@@ -66,9 +66,11 @@ jobs:
 
   # Bare metal under QEMU: checks the product on the target, then reports
   # instructions, stack and code size per ring length.
+  # Ubuntu 24.04 ships qemu-system-riscv32 in qemu-system-misc; 26.04 moved
+  # it to its own package.
   qemu:
     name: qemu (${{ matrix.target }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
