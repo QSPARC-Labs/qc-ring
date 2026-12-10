@@ -6,13 +6,14 @@
 ![Status][status-image]
 ![Apache2/MIT licensed][license-image]
 
-Allocation-free multiplication in GF(2)[x]/(x^r - 1), the ring behind
+Allocation-free arithmetic in GF(2)[x]/(x^r - 1), the ring behind
 quasi-cyclic code-based cryptography such as HQC and BIKE.
 
 ## About
 
-- One operation: `Ring::mul(out, a, b, scratch)` for any `r >= 1` whose
-  scratch buffer fits in memory.
+- Multiply (`mul`, `mul_acc`), square (`square`, `square_n`), invert
+  (`invert`, for BIKE-style `r`), and convert to and from bytes, for any
+  `r >= 1` whose buffers fit in memory.
 - `no_std`, no allocation, no `unsafe`.
 - Coefficient `x^i` is bit `i % 64` of word `i / 64`. Padding bits above
   `x^(r-1)` are ignored on input and cleared on output.

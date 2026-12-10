@@ -39,8 +39,8 @@ const fn max_scratch() -> usize {
         let Ok(ring) = Ring::new(LENGTHS[i]) else {
             panic!("invalid ring length")
         };
-        if ring.scratch_words() > max {
-            max = ring.scratch_words();
+        if ring.invert_scratch_words() > max {
+            max = ring.invert_scratch_words();
         }
         i += 1;
     }
@@ -197,6 +197,48 @@ fn run() -> bool {
         let instructions = counter::read() - start;
         let stack = sp.saturating_sub(lowest_touched());
         print_line(format_args!("{r},{w},{instructions},{stack}"));
+    }
+    ok &= other_operations(bufs, &mut state);
+    ok
+}
+
+/// Instructions for `square` and `invert` at the BIKE lengths, after
+/// checking on the target that `a a^-1 = 1` and `a^2 = a a`.
+fn other_operations(bufs: &mut Buffers, state: &mut u64) -> bool {
+    let mut ok = true;
+    print_line(format_args!("r,square_instructions,invert_instructions"));
+    for r in [12323, 24659, 40973] {
+        let ring = Ring::new(r).unwrap_or_else(|_| fail("invalid r"));
+        let w = ring.words();
+        let scratch = &mut bufs.scratch[..ring.invert_scratch_words()];
+        let (a, t, u) = (&mut bufs.a[..w], &mut bufs.t[..w], &mut bufs.u[..w]);
+        fill(a, state);
+        trim(a, r);
+        // Odd weight, so a is invertible unless a multiple of Phi_r.
+        if a.iter().map(|x| x.count_ones()).sum::<u32>() % 2 == 0 {
+            a[0] ^= 1;
+        }
+
+        let start = counter::read();
+        if ring.square(t, a).is_err() {
+            fail("square returned an error");
+        }
+        let square = counter::read() - start;
+        mul(&ring, u, a, a, scratch);
+        if t != u {
+            print_line(format_args!("r = {r}: a^2 != a a"));
+            ok = false;
+        }
+
+        let start = counter::read();
+        let invertible = ring.invert(t, a, scratch);
+        let invert = counter::read() - start;
+        mul(&ring, u, a, t, scratch);
+        if invertible != Ok(true) || u[0] != 1 || u[1..].iter().any(|&x| x != 0) {
+            print_line(format_args!("r = {r}: a a^-1 != 1"));
+            ok = false;
+        }
+        print_line(format_args!("{r},{square},{invert}"));
     }
     ok
 }
