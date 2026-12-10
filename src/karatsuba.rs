@@ -13,8 +13,9 @@ use zeroize::Zeroize;
 /// - 64-bit targets: on x86-64, 8 to 16 were within measurement noise of
 ///   each other and 30 to 60% faster than 1; 8 keeps the stack buffers of
 ///   the base case under 1 KiB.
-/// - 32-bit targets: under QEMU, 3 retired the fewest instructions of 1 to 4
-///   on both RV32I and Cortex-M3.
+/// - 32-bit targets: under QEMU, 3 retired fewer instructions than 2 or 4 on
+///   RV32I. On Cortex-M3, 4 retired 2 to 6% fewer than 3 but added about
+///   2 KB of code.
 #[cfg(target_pointer_width = "64")]
 const BASE_WORDS: usize = 8;
 #[cfg(not(target_pointer_width = "64"))]
@@ -159,20 +160,31 @@ fn schoolbook_n<const N: usize>(out: &mut [u64], a: &[u64], b: &[u64]) {
     acc.zeroize();
 }
 
-/// Writes `a * b` into `out` by the comb method on 32-bit words, for
-/// operands of exactly `N` 64-bit words: the base case of 32-bit targets,
-/// where every 64-bit shift costs several instructions.
+/// Whether the 32-bit base case multiplies operands of 3 64-bit words by one
+/// Karatsuba level over three 3-word combs instead of one 6-word comb.
 ///
-/// With `a` and `b` split into `n = 2N` words of 32 bits, the product is
-/// `sum_k x^k sum_i a_{i,k} x^(32 i) b`, where `a_{i,k}` is bit `k` of word
-/// `i` of `a`. Horner's rule over `k`, from 31 down to 0, adds `b` at word
-/// `i` under a mask made from `a_{i,k}` for every `i`, then shifts the
-/// accumulator left by one bit. Unlike shift-and-add, `b` is never shifted:
-/// each masked addition is one AND and one XOR per word, and the only shifts
-/// are the 31 one-bit shifts of the accumulator.
-///
-/// Each mask passes through [`black_box`], as in the 64-bit base case.
+/// The 6-word comb keeps 18 words of accumulator and operand in registers.
+/// RV32I has enough, and there the single comb retired fewer instructions
+/// under QEMU. The Cortex-M3 has about 12 free, so the 6-word comb spills on
+/// every pass while a 3-word comb nearly fits, and there the split retired
+/// 2 to 7% fewer instructions per `Ring::mul`.
 #[cfg(not(target_pointer_width = "64"))]
+const SPLIT_SIX_WORDS: bool = cfg!(target_arch = "arm");
+
+/// Writes `a * b` into `out` for operands of exactly `N` 64-bit words: the
+/// base case of 32-bit targets, where every 64-bit shift costs several
+/// instructions.
+///
+/// The operands are split into `2N` words of 32 bits and multiplied by
+/// [`comb`], or by [`karatsuba32`] for `N = 3` where [`SPLIT_SIX_WORDS`] is
+/// set.
+///
+/// Kept out of line: inlined into the recursive [`mul`], its buffers took
+/// stack in every Karatsuba level, and `Ring::mul` used about twice the
+/// stack, for 2 to 3% fewer instructions on Cortex-M3 and within 1% on
+/// RV32I.
+#[cfg(not(target_pointer_width = "64"))]
+#[inline(never)]
 #[allow(
     clippy::as_conversions,
     clippy::cast_possible_truncation,
@@ -189,31 +201,108 @@ fn schoolbook_n<const N: usize>(out: &mut [u64], a: &[u64], b: &[u64]) {
         b32[2 * i] = b[i] as u32;
         b32[2 * i + 1] = (b[i] >> 32) as u32;
     }
-    let n = 2 * N;
+    match N {
+        1 => comb::<2>(&mut acc, &a32, &b32),
+        2 => comb::<4>(&mut acc, &a32, &b32),
+        3 if SPLIT_SIX_WORDS => karatsuba32::<3>(&mut acc, &a32, &b32),
+        3 => comb::<6>(&mut acc, &a32, &b32),
+        _ => unreachable!("schoolbook_n: operands longer than BASE_WORDS"),
+    }
+    for i in 0..2 * N {
+        out[i] = u64::from(acc[2 * i]) | (u64::from(acc[2 * i + 1]) << 32);
+    }
+    // The halves and the product are derived from the operands, which may be
+    // secret.
+    a32.zeroize();
+    b32.zeroize();
+    acc.zeroize();
+}
+
+/// Writes `a * b` into `out[..4 H]` for operands of `2 H` 32-bit words, read
+/// from `a[..2 H]` and `b[..2 H]`, by one Karatsuba level over three
+/// [`comb`] products of `H` words.
+///
+/// With `a = a0 + x^(32 H) a1` and `b` likewise, the product is
+/// `p0 + x^(32 H) (p0 + p1 + p2) + x^(64 H) p2`, where `p0 = a0 b0`,
+/// `p2 = a1 b1` and `p1 = (a0 + a1)(b0 + b1)`.
+#[cfg(not(target_pointer_width = "64"))]
+#[inline(always)]
+fn karatsuba32<const H: usize>(out: &mut [u32], a: &[u32], b: &[u32]) {
+    let (a0, a1) = a[..2 * H].split_at(H);
+    let (b0, b1) = b[..2 * H].split_at(H);
+    let out = &mut out[..4 * H];
+    comb::<H>(&mut out[..2 * H], a0, b0);
+    comb::<H>(&mut out[2 * H..], a1, b1);
+    let mut sa = [0u32; H];
+    let mut sb = [0u32; H];
+    for i in 0..H {
+        sa[i] = a0[i] ^ a1[i];
+        sb[i] = b0[i] ^ b1[i];
+    }
+    let mut mid = [[0u32; H]; 2];
+    let mid32 = mid.as_flattened_mut();
+    comb::<H>(mid32, &sa, &sb);
+    for t in 0..2 * H {
+        mid32[t] ^= out[t] ^ out[2 * H + t];
+    }
+    for t in 0..2 * H {
+        out[H + t] ^= mid32[t];
+    }
+    // The sums and the middle product are derived from the operands, which
+    // may be secret.
+    sa.zeroize();
+    sb.zeroize();
+    mid.zeroize();
+}
+
+/// Writes `a * b` into `out[..2 M]` for operands of `M` 32-bit words, read
+/// from `a[..M]` and `b[..M]`, by the comb method.
+///
+/// The product is `sum_k x^k sum_i a_{i,k} x^(32 i) b`, where `a_{i,k}` is
+/// bit `k` of word `i` of `a`. Horner's rule over `k`, from 31 down to 0,
+/// adds `b` at word `i` under a mask made from `a_{i,k}` for every `i`, then
+/// shifts the accumulator left by one bit. Unlike shift-and-add, `b` is never
+/// shifted: each masked addition is one AND and one XOR per word, and the
+/// only shifts are the 31 one-bit shifts of the accumulator. With `M` fixed
+/// the loops over words unroll, so the accumulator and `b` stay in registers
+/// where the target has enough of them.
+///
+/// Each mask is made by shifting bit `k` of `a_i` to the sign bit and
+/// spreading it with an arithmetic shift, two instructions, and passes
+/// through [`black_box`], as in the 64-bit base case.
+#[cfg(not(target_pointer_width = "64"))]
+#[inline(always)]
+#[allow(
+    clippy::as_conversions,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    reason = "the casts reinterpret the bits for an arithmetic shift"
+)]
+fn comb<const M: usize>(out: &mut [u32], a: &[u32], b: &[u32]) {
+    let (a, b) = (&a[..M], &b[..M]);
+    // 2 M words; an array length cannot be written `2 * M`.
+    let mut halves = [[0u32; M]; 2];
+    let acc = halves.as_flattened_mut();
     for k in (0..32).rev() {
-        for i in 0..n {
-            let mask = black_box(0u32.wrapping_sub((a32[i] >> k) & 1));
-            for j in 0..n {
-                acc[i + j] ^= b32[j] & mask;
+        for i in 0..M {
+            let mask = black_box((((a[i] << (31 - k)) as i32) >> 31) as u32);
+            for j in 0..M {
+                acc[i + j] ^= b[j] & mask;
             }
         }
         if k > 0 {
-            // The product has fewer than 64 n bits, so nothing is shifted
+            // The product has fewer than 64 M bits, so nothing is shifted
             // out of the top word.
-            for t in (1..2 * n).rev() {
+            for t in (1..2 * M).rev() {
                 acc[t] = (acc[t] << 1) | (acc[t - 1] >> 31);
             }
             acc[0] <<= 1;
         }
     }
-    for i in 0..2 * N {
-        out[i] = u64::from(acc[2 * i]) | (u64::from(acc[2 * i + 1]) << 32);
-    }
-    // The halves and the partial products are derived from the operands,
-    // which may be secret.
-    a32.zeroize();
-    b32.zeroize();
-    acc.zeroize();
+    out[..2 * M].copy_from_slice(acc);
+    // The partial products are derived from the operands, which may be
+    // secret.
+    halves.zeroize();
 }
 
 /// `dst[k] ^= src[k]` over the shorter of the two lengths.
@@ -305,6 +394,47 @@ mod tests {
                 schoolbook(&mut got, &[a], &[b]);
                 assert_eq!(got.to_vec(), reference(&[a], &[b]), "a={a:#x} b={b:#x}");
             }
+        }
+    }
+
+    /// Both ways the 32-bit base case can multiply 3-word operands, one
+    /// 6-word comb or one Karatsuba level over 3-word combs, whichever
+    /// `SPLIT_SIX_WORDS` selects on this target.
+    #[cfg(not(target_pointer_width = "64"))]
+    #[test]
+    #[allow(
+        clippy::as_conversions,
+        clippy::cast_possible_truncation,
+        reason = "truncation splits a 64-bit word into its two halves"
+    )]
+    fn six_word_comb_and_split_match_reference() {
+        use super::{comb, karatsuba32};
+        fn halves(x: &[u64]) -> Vec<u32> {
+            x.iter()
+                .flat_map(|&w| [w as u32, (w >> 32) as u32])
+                .collect()
+        }
+        let mut state = 0x6a09_e667_f3bc_c908;
+        let edges = edge_words(&mut state);
+        let mut cases = vec![(vec![u64::MAX; 3], vec![u64::MAX; 3])];
+        for &e in &edges {
+            for pos in 0..3 {
+                let mut a: Vec<u64> = (0..3).map(|_| next(&mut state)).collect();
+                let mut b: Vec<u64> = (0..3).map(|_| next(&mut state)).collect();
+                a[pos] = e;
+                b[2 - pos] = e;
+                cases.push((a, b));
+            }
+        }
+        for (a, b) in &cases {
+            let want = halves(&reference(a, b));
+            let (a32, b32) = (halves(a), halves(b));
+            let mut got = [u32::MAX; 12];
+            comb::<6>(&mut got, &a32, &b32);
+            assert_eq!(got.to_vec(), want, "comb, a = {a:x?}, b = {b:x?}");
+            let mut got = [u32::MAX; 12];
+            karatsuba32::<3>(&mut got, &a32, &b32);
+            assert_eq!(got.to_vec(), want, "split, a = {a:x?}, b = {b:x?}");
         }
     }
 
