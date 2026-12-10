@@ -45,7 +45,8 @@ compiled code for Cortex-M3 and RV32I, and timing tests on x86-64 detect no
 leak. An earlier version timed an all-zero operand differently
 from a random one on one AArch64 CPU, with the cause unresolved. See the
 crate documentation for what has and has not been checked before using it
-on secret data.
+on secret data, and [SECURITY.md](SECURITY.md) for how to report a
+vulnerability.
 
 ## Minimum Supported Rust Version
 

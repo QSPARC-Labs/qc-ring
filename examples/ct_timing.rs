@@ -1,22 +1,39 @@
-//! dudect-style timing test for `Ring::mul` (statistical evidence, not proof).
+//! dudect-style timing test for the operations of `Ring` (statistical
+//! evidence, not proof).
 //!
-//! Two input classes share the same public `a`. Class 0 multiplies by a
-//! fixed `b`, class 1 by a fresh random `b`. The mode picks the vectors:
+//! Each sample runs one operation on a secret input `x`: class 0 on a fixed
+//! `x`, class 1 on a fresh random `x`. The operation is the first part of
+//! the mode argument, `op:mode`, or `mul` if there is none:
 //!
-//! - `zero` (the default): fixed all-zero `b`, random dense `b`.
-//! - `dense`: fixed random dense `b`, random dense `b`.
-//! - `sparse`: fixed random `b` of the given weight (default 66, the HQC-128
-//!   secret weight), random `b` of the same weight. This is the case that
-//!   matters for HQC and BIKE secrets.
+//! - `mul`: `a x` for a fixed public `a`.
+//! - `mul_acc`: `out + a x`, with `out` reset to the same public value
+//!   before every call.
+//! - `square`: `x^2`.
+//! - `square_n`: `x^(2^n)` with [`SQUARE_N`] as the public exponent.
+//! - `invert`: `x^-1`. Needs an `r` where `invert` is supported, such as the
+//!   BIKE length 12323. Its random inputs have odd weight, so that they are
+//!   invertible (almost surely); the all-zero input is not invertible.
 //!
-//! Two controls check the harness itself, on the `zero` inputs:
+//! The mode picks the vectors:
 //!
-//! - `null`: both classes multiply by the same fixed random `b`, so only the
-//!   class label differs. Any leak reported here comes from the harness or
-//!   the machine, not from `Ring::mul`.
-//! - `leak`: times a deliberately leaky multiply that skips the zero words of
-//!   `b`. The harness must report a leak here; if it does not, a pass in the
-//!   other modes means little.
+//! - `zero` (the default): fixed all-zero `x`, random dense `x`. For
+//!   `invert` this also compares a non-invertible input with invertible
+//!   ones, so it checks that the flag `invert` returns does not show in
+//!   its timing.
+//! - `dense`: fixed random dense `x`, random dense `x`.
+//! - `sparse`: fixed random `x` of the given weight (default 66, the HQC-128
+//!   secret weight), random `x` of the same weight. This is the case that
+//!   matters for HQC and BIKE secrets. `invert` needs an odd weight, such
+//!   as 71 (BIKE level 1).
+//!
+//! Two controls check the harness itself, for each operation:
+//!
+//! - `null`: both classes use the same fixed random `x`, so only the class
+//!   label differs. Any leak reported here comes from the harness or the
+//!   machine, not from the operation.
+//! - `leak`: the `zero` inputs, but an all-zero `x` skips the operation, as
+//!   a naive implementation would. The harness must report a leak here; if
+//!   it does not, a pass in the other modes means little.
 //!
 //! Before each timed call the harness can evict the caches by writing
 //! [`SCRUB_BYTES`] of memory (`scrub` as the fifth argument), so that both
@@ -37,9 +54,10 @@
 //! only that this machine, compiler and sample count detected no leak.
 //!
 //! Run on an idle machine:
-//! `cargo run --release --example ct_timing -- [r] [samples] [mode] [weight] [scrub|-] [dit]`.
-//! Defaults: `r = 1000`, 200,000 samples, `zero`, weight 66, no scrub, DIT as the
-//! system left it.
+//! `cargo run --release --example ct_timing -- [r] [samples] [[op:]mode] [weight] [scrub|-] [dit]`,
+//! for example `ct_timing 12323 20000 invert:sparse 71`.
+//! Defaults: `r = 1000`, 200,000 samples, `mul:zero`, weight 66, no scrub,
+//! DIT as the system left it.
 //! Exit status: 0 no leak detected, 1 leak suspected, 2 inconclusive.
 
 #![allow(
@@ -51,6 +69,8 @@
     reason = "statistics on timings and sample counts, which are public"
 )]
 
+use core::hint::black_box;
+use core::time::Duration;
 use qc_ring::Ring;
 use std::process::ExitCode;
 use std::time::Instant;
@@ -68,14 +88,63 @@ const CROPS: [f64; 5] = [100.0, 99.0, 90.0, 75.0, 50.0];
 /// cache of most current cores.
 const SCRUB_BYTES: usize = 4 << 20;
 
-/// The leaky multiply of the `leak` control: `Ring::mul`, but zero words of
-/// `b` skip their share of the work, as a naive sparse multiply would.
-fn leaky_mul(ring: &Ring, out: &mut [u64], a: &[u64], b: &[u64], scratch: &mut [u64]) {
-    if b.iter().all(|&w| w == 0) {
-        out.fill(0);
-        return;
+/// Time spent running the operation before measuring: about 1000 products
+/// at `r = 17669` on a current laptop core.
+const WARM_UP: Duration = Duration::from_millis(500);
+
+/// The public exponent `n` of `square_n`.
+const SQUARE_N: usize = 77;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Op {
+    Mul,
+    MulAcc,
+    Square,
+    SquareN,
+    Invert,
+}
+
+impl Op {
+    fn parse(name: &str) -> Op {
+        match name {
+            "mul" => Op::Mul,
+            "mul_acc" => Op::MulAcc,
+            "square" => Op::Square,
+            "square_n" => Op::SquareN,
+            "invert" => Op::Invert,
+            other => {
+                panic!("unknown operation {other}; use mul, mul_acc, square, square_n or invert")
+            }
+        }
     }
-    ring.mul(out, a, b, scratch).expect("lengths");
+
+    /// Runs the operation on the secret input `x`; `a` is the public factor
+    /// of `mul` and `mul_acc`.
+    fn run(self, ring: &Ring, out: &mut [u64], a: &[u64], x: &[u64], scratch: &mut [u64]) {
+        match self {
+            Op::Mul => ring.mul(out, a, x, scratch),
+            Op::MulAcc => ring.mul_acc(out, a, x, scratch),
+            Op::Square => ring.square(out, x),
+            Op::SquareN => ring.square_n(out, x, SQUARE_N),
+            Op::Invert => ring.invert(out, x, scratch).map(|ok| {
+                black_box(ok);
+            }),
+        }
+        .expect("lengths");
+    }
+
+    /// The `leak` control: [`Op::run`], but an all-zero `x` skips the work,
+    /// as a naive implementation would. The result is still correct (the
+    /// all-zero input of `invert` has no inverse and gives zero).
+    fn run_leaky(self, ring: &Ring, out: &mut [u64], a: &[u64], x: &[u64], scratch: &mut [u64]) {
+        if x.iter().all(|&w| w == 0) {
+            if self != Op::MulAcc {
+                out.fill(0);
+            }
+            return;
+        }
+        self.run(ring, out, a, x, scratch);
+    }
 }
 
 struct Rng(u64);
@@ -88,6 +157,18 @@ impl Rng {
         self.0 ^= self.0 << 17;
         self.0
     }
+}
+
+/// A random vector of `r` bits, of odd weight if `odd`.
+fn dense(r: usize, odd: bool, rng: &mut Rng) -> Vec<u64> {
+    let mut v: Vec<u64> = (0..r.div_ceil(64)).map(|_| rng.next()).collect();
+    if r % 64 != 0 {
+        v[r / 64] &= (1 << (r % 64)) - 1;
+    }
+    if odd && v.iter().map(|x| x.count_ones()).sum::<u32>() % 2 == 0 {
+        v[0] ^= 1;
+    }
+    v
 }
 
 /// A random vector of `r` bits with exactly `weight` of them set.
@@ -181,67 +262,90 @@ fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let r: usize = args.next().map_or(1000, |s| s.parse().expect("r"));
     let samples: usize = args.next().map_or(200_000, |s| s.parse().expect("samples"));
-    let mode = args.next().unwrap_or_else(|| "zero".into());
+    let mode_arg = args.next().unwrap_or_else(|| "zero".into());
+    let (op_name, mode) = mode_arg.split_once(':').unwrap_or(("mul", &mode_arg));
+    let op = Op::parse(op_name);
     let weight: usize = args.next().map_or(66, |s| s.parse().expect("weight"));
 
     let ring = Ring::new(r).expect("valid r");
     let w = ring.words();
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     let a: Vec<u64> = (0..w).map(|_| rng.next()).collect();
+    // The value `out` holds before each call; only `mul_acc` reads it.
+    let out_init: Vec<u64> = (0..w).map(|_| rng.next()).collect();
     let scrub = args.next().is_some_and(|s| s == "scrub");
     let dit = args.next().is_some_and(|s| s == "dit");
     if dit && !enable_dit() {
         println!("inconclusive: DIT requested but not available on this CPU");
         return ExitCode::from(2);
     }
-    let fixed: Vec<u64> = match mode.as_str() {
+    let odd = op == Op::Invert;
+    assert!(
+        !(odd && mode == "sparse" && weight % 2 == 0),
+        "invert needs an odd weight, such as 71"
+    );
+    let fixed: Vec<u64> = match mode {
         "zero" | "leak" => vec![0u64; w],
-        "dense" | "null" => (0..w).map(|_| rng.next()).collect(),
+        "dense" | "null" => dense(r, odd, &mut rng),
         "sparse" => sparse(r, weight, &mut rng),
         other => panic!("unknown mode {other}; use zero, dense, sparse, null or leak"),
     };
     let mut evict = vec![0u8; if scrub { SCRUB_BYTES } else { 0 }];
-    let mut b = vec![0u64; w];
+    let mut x = vec![0u64; w];
     let mut out = vec![0u64; w];
-    let mut scratch = vec![0u64; ring.scratch_words()];
+    let mut scratch = vec![0u64; ring.invert_scratch_words()];
+
+    if op == Op::Invert {
+        let mut probe = vec![0u64; w];
+        let invertible = ring
+            .invert(&mut probe, &fixed, &mut scratch)
+            .expect("invert needs a supported r, such as 12323");
+        // Only the all-zero input of the zero and leak modes may fail.
+        assert!(
+            invertible || fixed.iter().all(|&v| v == 0),
+            "fixed input not invertible"
+        );
+    }
 
     // Warm up caches and frequency scaling before measuring.
-    for _ in 0..1000 {
-        ring.mul(&mut out, &a, &fixed, &mut scratch)
-            .expect("lengths");
+    let warm_up = Instant::now();
+    while warm_up.elapsed() < WARM_UP {
+        out.copy_from_slice(&out_init);
+        op.run(&ring, &mut out, &a, &fixed, &mut scratch);
     }
 
     let mut times: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
     for _ in 0..samples {
         let class = (rng.next() & 1) as usize;
         // Both classes run the generator, so input preparation costs the same.
-        let fresh: Vec<u64> = if mode == "sparse" {
+        let fresh = if mode == "sparse" {
             sparse(r, weight, &mut rng)
         } else {
-            (0..w).map(|_| rng.next()).collect()
+            dense(r, odd, &mut rng)
         };
         // In the null control both classes use the fixed input.
         let use_fixed = class == 0 || mode == "null";
-        b.copy_from_slice(if use_fixed { &fixed } else { &fresh });
+        x.copy_from_slice(if use_fixed { &fixed } else { &fresh });
+        out.copy_from_slice(&out_init);
         if scrub {
             for (i, byte) in evict.iter_mut().enumerate() {
                 *byte = byte.wrapping_add(i as u8);
             }
-            core::hint::black_box(&evict);
+            black_box(&evict);
         }
         let start = Instant::now();
         if mode == "leak" {
-            leaky_mul(&ring, &mut out, &a, &b, &mut scratch);
+            op.run_leaky(&ring, &mut out, &a, &x, &mut scratch);
         } else {
-            ring.mul(&mut out, &a, &b, &mut scratch).expect("lengths");
+            op.run(&ring, &mut out, &a, &x, &mut scratch);
         }
         let t = start.elapsed().as_nanos() as f64;
-        core::hint::black_box(&out);
+        black_box(&out);
         times[class].push(t);
     }
 
     println!(
-        "r = {r}, mode = {mode}, scrub = {scrub}, dit = {dit}, samples = {samples} (class 0: {}, class 1: {})",
+        "r = {r}, op = {op_name}, mode = {mode}, scrub = {scrub}, dit = {dit}, samples = {samples} (class 0: {}, class 1: {})",
         times[0].len(),
         times[1].len()
     );

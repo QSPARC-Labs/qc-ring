@@ -49,9 +49,10 @@
 //!
 //! # Algorithm
 //!
-//! The full product comes from recursive Karatsuba on 64-bit words, then
-//! one fold reduces it modulo `x^r - 1`. The base case depends on the
-//! target's word size:
+//! The full product comes from Toom-3 on 64-bit words from 28 words up
+//! (Bodrato's points 0, 1, x, x + 1 and infinity, so that it needs only XOR
+//! and shifts), recursive Karatsuba below that, then one fold reduces it
+//! modulo `x^r - 1`. The base case depends on the target's word size:
 //!
 //! - 64-bit targets: masked shift-and-add on up to 8 words, written so the
 //!   compiler can vectorize it.
@@ -113,15 +114,21 @@
 //! - **Timing, dudect-style** (`examples/ct_timing.rs`), of [`Ring::mul`],
 //!   `r = 17669`, 60,000
 //!   samples per run. The harness has two controls: `leak` (a multiply that
-//!   skips zero words, which must be flagged) and `null` (the same input in
-//!   both classes, which must not be).
+//!   skips an all-zero operand, which must be flagged) and `null` (the same
+//!   input in both classes, which must not be).
 //!   - x86-64 (Intel Core Ultra 5 238V): `leak` max |t| 41,046 (flagged),
 //!     `null` 1.11; fixed all-zero, dense and sparse `b` against random `b`
 //!     gave 1.44, 2.23 and 1.22, and all-zero with the caches evicted before
 //!     each call 1.23. No leak detected.
-//!   - AArch64: the `timing-aarch64` CI job runs every mode on a GitHub
-//!     macOS runner, with DIT off and on. Results from a shared virtual
-//!     machine are weak evidence either way. An earlier version of this
+//!   - The same modes and controls, on the same CPU, for [`Ring::mul_acc`]
+//!     (60,000 samples), [`Ring::square`] and [`Ring::square_n`] (200,000)
+//!     at `r = 17669`, and [`Ring::invert`] (10,000) at `r = 12323` with
+//!     odd-weight inputs: every `leak` control was flagged, and no other run
+//!     reached |t| 4.5 (largest 4.18, for `square` with all-zero input,
+//!     then 1.38 and 1.98 on reruns).
+//!   - AArch64: the `timing-aarch64` CI job runs every operation and mode
+//!     on a GitHub macOS runner, with DIT off and on. Results from a shared
+//!     virtual machine are weak evidence either way. An earlier version of this
 //!     crate, with a different base case, showed all-zero `b` against random
 //!     `b` at |t| 7.35 and 8.05 on one Apple CPU with DIT off, before the
 //!     mask barrier and the controls were added; the same version on the CI
@@ -145,6 +152,7 @@
 
 mod karatsuba;
 mod power;
+mod toom;
 
 use core::fmt;
 use core::hint::black_box;
@@ -244,7 +252,7 @@ pub struct Ring {
     r: usize,
     words: usize,
     last_mask: u64,
-    karatsuba_scratch: usize,
+    product_scratch: usize,
     scratch: usize,
 }
 
@@ -270,12 +278,13 @@ impl Ring {
         } else {
             (1u64 << bits_in_last) - 1
         };
-        let Some(karatsuba_scratch) = karatsuba::scratch_words(words) else {
+        let Some(product_scratch) = toom::scratch_words(words) else {
             return Err(Error::InvalidDegree);
         };
-        // Two masked operand copies and the 2w-word product, then Karatsuba.
+        // Two masked operand copies and the 2w-word product, then the scratch
+        // of the recursive product.
         // `4 * words` cannot overflow: `words <= usize::MAX / 64 + 1`.
-        let Some(scratch) = (4 * words).checked_add(karatsuba_scratch) else {
+        let Some(scratch) = (4 * words).checked_add(product_scratch) else {
             return Err(Error::InvalidDegree);
         };
         // Scratch is the largest buffer, so if it fits in a slice so does
@@ -288,7 +297,7 @@ impl Ring {
             r,
             words,
             last_mask,
-            karatsuba_scratch,
+            product_scratch,
             scratch,
         })
     }
@@ -308,7 +317,7 @@ impl Ring {
     /// Minimum scratch length, in words, for [`Ring::mul`].
     ///
     /// Roughly `8 * words()`: `4 * words()` for the operand copies and the
-    /// full product, and about as much again for Karatsuba.
+    /// full product, and about as much again for Toom-3 and Karatsuba.
     #[must_use]
     pub const fn scratch_words(&self) -> usize {
         self.scratch
@@ -610,7 +619,7 @@ impl Ring {
             let (ca, rest) = scratch.split_at_mut(w);
             let (cb, rest) = rest.split_at_mut(w);
             let (product, rest) = rest.split_at_mut(2 * w);
-            let karatsuba_scratch = &mut rest[..self.karatsuba_scratch];
+            let product_scratch = &mut rest[..self.product_scratch];
 
             // Masking the copies makes the result independent of input
             // padding, without a data-dependent check.
@@ -619,7 +628,7 @@ impl Ring {
             ca[w - 1] &= self.last_mask;
             cb[w - 1] &= self.last_mask;
 
-            karatsuba::mul(product, ca, cb, karatsuba_scratch);
+            toom::mul(product, ca, cb, product_scratch);
             self.fold(out, accumulate, |j| product[j]);
         }
         // The operand copies and partial products reveal the operands, which
