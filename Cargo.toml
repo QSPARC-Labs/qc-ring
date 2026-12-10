@@ -1,16 +1,16 @@
 [package]
 name = "qc-ring"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.85"
-description = "Allocation-free arithmetic in GF(2)[x]/(x^r - 1) for quasi-cyclic codes"
+description = "Constant-time, allocation-free arithmetic in GF(2)[x]/(x^r - 1) for quasi-cyclic codes such as HQC and BIKE"
 license = "Apache-2.0 OR MIT"
 repository = "https://github.com/QSPARC-Labs/qc-ring"
 readme = "README.md"
 # Timing and instruction checks for development; not part of the crate.
 exclude = ["/ct"]
 categories = ["cryptography", "no-std", "mathematics"]
-keywords = ["gf2", "polynomial", "quasi-cyclic", "hqc", "code-based"]
+keywords = ["gf2", "quasi-cyclic", "hqc", "bike", "constant-time"]
 
 [dependencies]
 zeroize = { version = "1.8", default-features = false }

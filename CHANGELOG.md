@@ -1,0 +1,40 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## 0.1.1 (2026-12-10)
+### Added
+- `Ring::mul_acc`, `Ring::square`, `Ring::square_n` and `Ring::invert`, with
+  `Ring::invert_scratch_words` ([#3]).
+- `Ring::bytes`, `Ring::load_bytes` and `Ring::store_bytes` ([#3]).
+- `Error::InversionUnsupported` and `Buffer::Bytes` ([#3]).
+
+### Changed
+- Use Toom-3 above 28 words, with Karatsuba below it ([#16]).
+- Use a comb base case on 32-bit targets and a faster masked base case on
+  64-bit targets ([#1], [#2], [#20]).
+- `Ring::mul` uses less stack on 32-bit targets ([#16], [#20]).
+
+### Security
+- Check the compiled Cortex-M3 and RV32I code with BINSEC ([#17]).
+- Add timing tests for every operation ([#15]).
+- Check against SageMath and the BIKE known-answer keys ([#14], [#19]).
+- Add a security policy ([#13], [#18]).
+
+[#1]: https://github.com/QSPARC-Labs/qc-ring/pull/1
+[#2]: https://github.com/QSPARC-Labs/qc-ring/pull/2
+[#3]: https://github.com/QSPARC-Labs/qc-ring/pull/3
+[#13]: https://github.com/QSPARC-Labs/qc-ring/pull/13
+[#14]: https://github.com/QSPARC-Labs/qc-ring/pull/14
+[#15]: https://github.com/QSPARC-Labs/qc-ring/pull/15
+[#16]: https://github.com/QSPARC-Labs/qc-ring/pull/16
+[#17]: https://github.com/QSPARC-Labs/qc-ring/pull/17
+[#18]: https://github.com/QSPARC-Labs/qc-ring/pull/18
+[#19]: https://github.com/QSPARC-Labs/qc-ring/pull/19
+[#20]: https://github.com/QSPARC-Labs/qc-ring/pull/20
+
+## 0.1.0 (2026-12-09)
+- Initial release

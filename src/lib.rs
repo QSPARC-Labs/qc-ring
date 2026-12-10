@@ -57,18 +57,23 @@
 //! - 64-bit targets: masked shift-and-add on up to 8 words, written so the
 //!   compiler can vectorize it.
 //! - 32-bit targets: the comb method on 32-bit words, up to 3 64-bit words,
-//!   so that no 64-bit shift has to be emulated.
+//!   so that no 64-bit shift has to be emulated. On Arm, 3-word operands
+//!   take one Karatsuba step over three 3-word combs, which fit in its
+//!   registers.
 //!
-//! Instructions per call under QEMU (Rust 1.100.1, release):
+//! Instructions and stack per `mul` under QEMU (Rust 1.100.1, release):
 //!
-//! | `r` | RV32I | Cortex-M3 |
-//! |---|---|---|
-//! | 12323 | 3.97 M | 4.92 M |
-//! | 17669 | 8.11 M | 9.90 M |
-//! | 24659 | 11.9 M | 14.7 M |
-//! | 35851 | 24.7 M | 30.3 M |
-//! | 40973 | 29.0 M | 35.8 M |
-//! | 57637 | 49.8 M | 59.9 M |
+//! | `r` | RV32I | Cortex-M3 | Stack, RV32I | Stack, Cortex-M3 |
+//! |---|---|---|---|---|
+//! | 12323 | 3.50 M | 3.90 M | 880 B | 1116 B |
+//! | 17669 | 5.87 M | 6.52 M | 912 B | 1108 B |
+//! | 24659 | 9.27 M | 11.0 M | 916 B | 1140 B |
+//! | 35851 | 17.1 M | 19.1 M | 1008 B | 1244 B |
+//! | 40973 | 20.2 M | 22.9 M | 1012 B | 1276 B |
+//! | 57637 | 33.2 M | 37.3 M | 1044 B | 1268 B |
+//!
+//! `invert` takes 65.8 M (RV32I) and 73.7 M (Cortex-M3) instructions at
+//! r = 12323, and 429 M and 486 M at r = 40973.
 //!
 //! These are instruction counts, not cycles: QEMU does not model the
 //! pipeline or memory of a real core.
