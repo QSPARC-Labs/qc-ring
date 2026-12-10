@@ -127,10 +127,15 @@
 //!
 //! # Algorithm
 //!
-//! The full product comes from Toom-3 on 64-bit words from 28 words up
+//! The product comes from Toom-3 on 64-bit words from 28 words up
 //! (Bodrato's points 0, 1, x, x + 1 and infinity, so that it needs only XOR
-//! and shifts), recursive Karatsuba below that, then one fold reduces it
-//! modulo `x^r - 1`. The base case depends on the target's word size:
+//! and shifts) and recursive Karatsuba below that. The top Toom-3 level
+//! reduces each of its five partial products modulo `x^r - 1` into `out` as
+//! soon as it is known, so the full product is never stored, and the
+//! padding bits of the operands are masked as they are read rather than in
+//! copies. The levels below keep part of their work in their own output
+//! (for Karatsuba, Thomé's layout). The base case depends on the target's
+//! word size:
 //!
 //! - 64-bit targets: masked shift-and-add on up to 8 words, written so the
 //!   compiler can vectorize it.
@@ -139,19 +144,20 @@
 //!   take one Karatsuba step over three 3-word combs, which fit in its
 //!   registers.
 //!
-//! Instructions and stack per `mul` under QEMU (Rust 1.100.1, release):
+//! Instructions and stack per `mul` under QEMU (Rust 1.100.1, release),
+//! and the scratch it needs on these 32-bit targets:
 //!
-//! | `r` | RV32I | Cortex-M3 | Stack, RV32I | Stack, Cortex-M3 |
-//! |---|---|---|---|---|
-//! | 12323 | 3.50 M | 3.90 M | 880 B | 1116 B |
-//! | 17669 | 5.87 M | 6.52 M | 912 B | 1108 B |
-//! | 24659 | 9.27 M | 11.0 M | 916 B | 1140 B |
-//! | 35851 | 17.1 M | 19.1 M | 1008 B | 1244 B |
-//! | 40973 | 20.2 M | 22.9 M | 1012 B | 1276 B |
-//! | 57637 | 33.2 M | 37.3 M | 1044 B | 1268 B |
+//! | `r` | RV32I | Cortex-M3 | Stack, RV32I | Stack, Cortex-M3 | Scratch |
+//! |---|---|---|---|---|---|
+//! | 12323 | 3.52 M | 3.92 M | 1040 B | 1068 B | 5648 B |
+//! | 17669 | 5.91 M | 6.55 M | 1072 B | 1060 B | 8304 B |
+//! | 24659 | 9.37 M | 11.0 M | 1092 B | 1096 B | 11456 B |
+//! | 35851 | 17.2 M | 19.2 M | 1184 B | 1204 B | 16528 B |
+//! | 40973 | 20.4 M | 23.0 M | 1204 B | 1240 B | 18912 B |
+//! | 57637 | 33.5 M | 37.5 M | 1236 B | 1232 B | 26720 B |
 //!
-//! `invert` takes 65.8 M (RV32I) and 73.7 M (Cortex-M3) instructions at
-//! r = 12323, and 429 M and 486 M at r = 40973.
+//! `invert` takes 66.1 M (RV32I) and 74.0 M (Cortex-M3) instructions at
+//! r = 12323, and 432 M and 488 M at r = 40973.
 //!
 //! These are instruction counts, not cycles: QEMU does not model the
 //! pipeline or memory of a real core.
@@ -236,6 +242,9 @@
 mod karatsuba;
 mod power;
 mod toom;
+
+// The top level of the product.
+use toom::{mul_pieces, pieces_scratch_words};
 
 use core::fmt;
 use core::hint::black_box;
@@ -335,7 +344,6 @@ pub struct Ring {
     r: usize,
     words: usize,
     last_mask: u64,
-    product_scratch: usize,
     scratch: usize,
 }
 
@@ -344,8 +352,9 @@ impl Ring {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidDegree`] if `r` is zero, or if the scratch buffer
-    /// would exceed `isize::MAX` bytes, the largest slice Rust allows.
+    /// [`Error::InvalidDegree`] if `r` is zero, or if the scratch buffer of
+    /// [`Ring::invert`], the largest, would exceed `isize::MAX` bytes, the
+    /// largest slice Rust allows.
     pub const fn new(r: usize) -> Result<Self, Error> {
         if r == 0 {
             return Err(Error::InvalidDegree);
@@ -361,18 +370,16 @@ impl Ring {
         } else {
             (1u64 << bits_in_last) - 1
         };
-        let Some(product_scratch) = toom::scratch_words(words) else {
+        let Some(scratch) = pieces_scratch_words(words) else {
             return Err(Error::InvalidDegree);
         };
-        // Two masked operand copies and the 2w-word product, then the scratch
-        // of the recursive product.
-        // `4 * words` cannot overflow: `words <= usize::MAX / 64 + 1`.
-        let Some(scratch) = (4 * words).checked_add(product_scratch) else {
+        // The scratch of `invert` is the largest buffer, so if it fits in a
+        // slice so does every other one. `2 * words` cannot overflow:
+        // `words <= usize::MAX / 64 + 1`.
+        let Some(invert_scratch) = scratch.checked_add(2 * words) else {
             return Err(Error::InvalidDegree);
         };
-        // Scratch is the largest buffer, so if it fits in a slice so does
-        // every other one.
-        match scratch.checked_mul(size_of::<u64>()) {
+        match invert_scratch.checked_mul(size_of::<u64>()) {
             Some(bytes) if bytes <= isize::MAX.unsigned_abs() => {}
             _ => return Err(Error::InvalidDegree),
         }
@@ -380,7 +387,6 @@ impl Ring {
             r,
             words,
             last_mask,
-            product_scratch,
             scratch,
         })
     }
@@ -399,8 +405,10 @@ impl Ring {
 
     /// Minimum scratch length, in words, for [`Ring::mul`].
     ///
-    /// Roughly `8 * words()`: `4 * words()` for the operand copies and the
-    /// full product, and about as much again for Toom-3 and Karatsuba.
+    /// About `3.7 * words()` at the HQC and BIKE ring lengths, and at most
+    /// `4.1 * words()`: `8/3 * words()` for the partial products of the top
+    /// Toom-3 level and about `words()` for the levels below. Below 28 words,
+    /// the full product of `2 * words()` and the scratch of Karatsuba.
     #[must_use]
     pub const fn scratch_words(&self) -> usize {
         self.scratch
@@ -414,9 +422,10 @@ impl Ring {
     ///
     /// During the call, the first [`Ring::scratch_words`] words of `scratch`
     /// hold operand-derived intermediates; on `Ok` they are all zero again.
-    /// Words past that prefix are not touched. The base case also uses about
-    /// 720 bytes of stack for operand-derived words, which it zeroes before
-    /// returning. Wiping `a`, `b` and `out` is up to the caller, and copies
+    /// Words past that prefix are not touched. The base case also keeps
+    /// operand-derived words on the stack, which it zeroes before returning:
+    /// about 720 bytes on 64-bit targets, and less on 32-bit targets. Wiping
+    /// `a`, `b` and `out` is up to the caller, and copies
     /// the compiler keeps in registers or spills to the stack are not
     /// covered.
     ///
@@ -482,7 +491,7 @@ impl Ring {
             clippy::cast_possible_truncation,
             reason = "truncation takes one 32-bit half of a word"
         )]
-        self.fold(out, false, |j| {
+        self.fold(out, |j| {
             power::spread((word(j >> 1) >> (32 * (j & 1))) as u32)
         });
         Ok(())
@@ -586,12 +595,8 @@ impl Ring {
             out.copy_from_slice(a);
             out[w - 1] &= self.last_mask;
             let mut k = 1;
-            // Position of the top bit of n. Not `leading_zeros`, which some
-            // targets (RV32IMC) implement with a multiply.
-            let mut top = 0;
-            while n >> (top + 1) != 0 {
-                top += 1;
-            }
+            // n >= 1, since r >= 3 here.
+            let top = power::top_bit(n);
             for bit in (0..top).rev() {
                 self.square_n(t, out, k)?;
                 self.mul(u, t, out, rest)?;
@@ -698,41 +703,80 @@ impl Ring {
         }
 
         let scratch = &mut scratch[..self.scratch];
-        {
-            let (ca, rest) = scratch.split_at_mut(w);
-            let (cb, rest) = rest.split_at_mut(w);
-            let (product, rest) = rest.split_at_mut(2 * w);
-            let product_scratch = &mut rest[..self.product_scratch];
-
-            // Masking the copies makes the result independent of input
-            // padding, without a data-dependent check.
-            ca.copy_from_slice(a);
-            cb.copy_from_slice(b);
-            ca[w - 1] &= self.last_mask;
-            cb[w - 1] &= self.last_mask;
-
-            toom::mul(product, ca, cb, product_scratch);
-            self.fold(out, accumulate, |j| product[j]);
+        if !accumulate {
+            out.fill(0);
         }
-        // The operand copies and partial products reveal the operands, which
-        // may be secret, so they must not outlive the call.
+        // The padding bits of `a` and `b` are masked as they are read, so
+        // the result does not depend on them, without a data-dependent
+        // check. Each piece of the product is reduced as it arrives.
+        mul_pieces(a, b, self.last_mask, scratch, |offset, piece| {
+            self.add_piece(out, offset, piece);
+        });
+        // A product of reduced elements has no padding bits; for `mul_acc`
+        // this clears any padding `out` had.
+        out[w - 1] &= self.last_mask;
+        // The partial products reveal the operands, which may be secret, so
+        // they must not outlive the call.
         scratch.zeroize();
         Ok(())
     }
 
-    /// Folds a full product of two reduced elements into `out`, replacing
-    /// `out` or, if `accumulate`, adding to it. `product(j)` is word `j` of
-    /// the product, for `j < 2 * words`.
+    /// Adds `x^(64 offset) piece`, a piece of the product of two reduced
+    /// elements, to `out`, reduced modulo `x^r - 1`. The piece must lie
+    /// within the `2 * words` words of the product and have no bit at
+    /// `2r - 1` or above, as holds for the pieces of [`mul_pieces`].
     ///
-    /// Both factors have degree below `r`, so the product has degree at most
-    /// `2r - 2` and one fold `low + (p >> r)` reduces it. The branches on
-    /// `r % 64`, `accumulate` and the index arithmetic depend only on public
-    /// values.
+    /// `x^r = 1` moves bit `r + j` to bit `j`. The bits of the piece at `r`
+    /// and above that share the word of `x^(r-1)` are added to `out` both
+    /// there, as padding, and moved down; the caller clears the padding
+    /// once every piece is in. The branches on `r % 64` and the ranges
+    /// depend only on public values.
     #[allow(
         clippy::integer_division_remainder_used,
         reason = "r is public, and the divisor is the constant 64"
     )]
-    fn fold(&self, out: &mut [u64], accumulate: bool, product: impl Fn(usize) -> u64) {
+    fn add_piece(&self, out: &mut [u64], offset: usize, piece: &[u64]) {
+        let w = self.words;
+        let q = self.r / WORD_BITS;
+        let s = self.r % WORD_BITS;
+        let end = offset + piece.len();
+        debug_assert!(end <= 2 * w);
+        // Words below word w, as they are.
+        for t in offset..end.min(w) {
+            out[t] ^= piece[t - offset];
+        }
+        // Word t from word q up, moved down by r bits. When s == 0, q = w
+        // and t - q < w. When s != 0, q = w - 1, and word t goes to words
+        // t - q and t - q - 1. Only t = 2w - 1 reaches t - q = w, and the
+        // bits it would put there are at 2r - 1 or above, so zero.
+        for t in offset.max(q)..end {
+            let x = piece[t - offset];
+            let i = t - q;
+            if s == 0 {
+                out[i] ^= x;
+            } else {
+                if i < w {
+                    out[i] ^= x >> s;
+                }
+                if i > 0 {
+                    out[i - 1] ^= x << (WORD_BITS - s);
+                }
+            }
+        }
+    }
+
+    /// Writes into `out` the reduction of a full product of two reduced
+    /// elements. `product(j)` is word `j` of the product, for
+    /// `j < 2 * words`.
+    ///
+    /// Both factors have degree below `r`, so the product has degree at most
+    /// `2r - 2` and one fold `low + (p >> r)` reduces it. The branches on
+    /// `r % 64` and the index arithmetic depend only on public values.
+    #[allow(
+        clippy::integer_division_remainder_used,
+        reason = "r is public, and the divisor is the constant 64"
+    )]
+    fn fold(&self, out: &mut [u64], product: impl Fn(usize) -> u64) {
         let w = self.words;
         let q = self.r / WORD_BITS;
         let s = self.r % WORD_BITS;
@@ -749,13 +793,10 @@ impl Ring {
             } else {
                 product(i)
             };
-            let value = low ^ wrapped;
-            *o = if accumulate { *o ^ value } else { value };
+            *o = low ^ wrapped;
         }
         // `low` is masked and `wrapped` has degree at most `r - 2`, so the
-        // padding bits of a fresh product are clear; for `mul_acc` this also
-        // clears any padding `out` had.
-        out[w - 1] &= self.last_mask;
+        // padding bits are clear.
     }
 }
 

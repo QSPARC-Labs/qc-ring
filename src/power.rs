@@ -55,6 +55,21 @@ pub(crate) const fn pow2_mod(k: usize, r: usize) -> usize {
     result
 }
 
+/// Position of the top set bit of `n >= 1`. A cursor bit is shifted up one
+/// place at a time while it does not exceed `n`, and the loop stops when it
+/// is shifted out, so no shift amount reaches `usize::BITS`. Not
+/// `leading_zeros`, which some targets (RV32IMC) implement with a multiply.
+/// `n` is public.
+pub(crate) const fn top_bit(n: usize) -> u32 {
+    let mut top = 0;
+    let mut cursor: usize = 2;
+    while cursor != 0 && cursor <= n {
+        top += 1;
+        cursor <<= 1;
+    }
+    top
+}
+
 /// Whether `r` is a prime at least 3 for which 2 generates the
 /// multiplicative group mod `r`.
 ///
@@ -83,7 +98,7 @@ pub(crate) fn has_fermat_inverse(r: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{has_fermat_inverse, mul_mod, pow2_mod, spread};
+    use super::{has_fermat_inverse, mul_mod, pow2_mod, spread, top_bit};
 
     #[test]
     fn spread_squares_a_word() {
@@ -106,6 +121,19 @@ mod tests {
         // 2 has order 12 mod 13.
         assert_eq!(pow2_mod(12, 13), 1);
         assert_eq!(pow2_mod(12 * 1000 + 5, 13), 6);
+    }
+
+    #[test]
+    fn top_bit_of_every_width() {
+        assert_eq!(top_bit(1), 0);
+        for i in 1..usize::BITS {
+            assert_eq!(top_bit(1 << i), i, "i = {i}");
+            assert_eq!(top_bit((1 << i) | ((1 << i) - 1)), i, "i = {i}");
+        }
+        assert_eq!(top_bit(usize::MAX), usize::BITS - 1);
+        // r - 2 for r = 2147483659, a prime with 2 primitive that
+        // `Ring::new` accepts on 32-bit targets: its top bit is bit 31.
+        assert_eq!(top_bit(2_147_483_657), 31);
     }
 
     #[test]

@@ -47,30 +47,35 @@ const fn third(n: usize) -> usize {
 
 /// Scratch words [`mul`] needs for `n`-word operands, or `None` on overflow.
 ///
-/// Each Toom-3 level with part length `k = ceil(n / 3)` uses `8 k + 6`
-/// words (two `(k + 1)`-word evaluations, two `(2k + 2)`-word products and
-/// one `2k`-word product) and recurses on `k + 1`, the longest evaluation.
-/// The products at 0 and infinity, on `k` and `n - 2k <= k` words, run
-/// before anything is kept in scratch, so they reuse the whole scratch;
-/// they fit because the Karatsuba scratch of `k` words is below `8 k` and
-/// scratch grows with length within each method.
+/// Each Toom-3 level with part length `k = ceil(n / 3)` uses `6 k + 6`
+/// words (two `(k + 1)`-word evaluations and the two `(2k + 2)`-word
+/// products at `x` and `x + 1`) and recurses on `k + 1`, the longest
+/// evaluation. The product at 1 goes in the middle of `out`. The products
+/// at 0 and infinity, on `k` and `n - 2k <= k` words, run before anything
+/// is kept in scratch, so they reuse the whole scratch; they fit because
+/// the scratch needed grows with the length.
 pub(crate) const fn scratch_words(n: usize) -> Option<usize> {
     let mut n = n;
     let mut total: usize = 0;
     while n >= TOOM_WORDS {
         let k = third(n);
-        let Some(level) = k.checked_mul(8) else {
+        // k <= usize::MAX / 3 + 1, so k + 1 cannot overflow.
+        n = k + 1;
+        // 6 (k + 1) by additions: a multiply by 6, unlike one by a power of
+        // two, can compile to a multiply instruction.
+        let Some(two) = n.checked_mul(2) else {
             return None;
         };
-        let Some(level) = level.checked_add(6) else {
+        let Some(level) = two.checked_add(two) else {
+            return None;
+        };
+        let Some(level) = level.checked_add(two) else {
             return None;
         };
         let Some(sum) = total.checked_add(level) else {
             return None;
         };
         total = sum;
-        // k <= usize::MAX / 3 + 1, so k + 1 cannot overflow.
-        n = k + 1;
     }
     let Some(base) = karatsuba::scratch_words(n) else {
         return None;
@@ -78,19 +83,37 @@ pub(crate) const fn scratch_words(n: usize) -> Option<usize> {
     total.checked_add(base)
 }
 
+/// Scratch words [`mul_pieces`] needs for `n`-word operands, or `None` on
+/// overflow.
+///
+/// Below [`TOOM_WORDS`], the `2n`-word product and the scratch of [`mul`].
+/// From there, `2k` words more than [`mul`], with `k = ceil(n / 3)`: the top
+/// level keeps the product at 1 in scratch, where [`mul`] puts it in `out`,
+/// and the products at 0 and infinity in the space of the evaluations.
+pub(crate) const fn pieces_scratch_words(n: usize) -> Option<usize> {
+    let Some(below) = scratch_words(n) else {
+        return None;
+    };
+    let part = if n < TOOM_WORDS { n } else { third(n) };
+    let Some(extra) = part.checked_mul(2) else {
+        return None;
+    };
+    below.checked_add(extra)
+}
+
 /// Writes the full product `a * b` into `out`, overwriting it.
 ///
 /// Contract as for [`karatsuba::mul`]: `a.len() == b.len() == n`,
-/// `out.len() == 2 * n`, and `scratch.len() >= scratch_words(n)`. Scratch
-/// contents on return are unspecified and may hold values derived from the
-/// operands.
-pub(crate) fn mul(out: &mut [u64], a: &[u64], b: &[u64], scratch: &mut [u64]) {
+/// `out.len() == 2 * n`, `scratch.len() >= scratch_words(n)`, and the last
+/// word of each operand is read through `last`. Scratch contents on return
+/// are unspecified and may hold values derived from the operands.
+pub(crate) fn mul(out: &mut [u64], a: &[u64], b: &[u64], last: u64, scratch: &mut [u64]) {
     let n = a.len();
     debug_assert_eq!(b.len(), n);
     debug_assert_eq!(out.len(), 2 * n);
 
     if n < TOOM_WORDS {
-        karatsuba::mul(out, a, b, scratch);
+        karatsuba::mul(out, a, b, last, scratch);
         return;
     }
 
@@ -100,48 +123,26 @@ pub(crate) fn mul(out: &mut [u64], a: &[u64], b: &[u64], scratch: &mut [u64]) {
     // w1, w2, w3 of at most 2k words each.
     let k = third(n);
     debug_assert!(n - 2 * k >= 1 && n - 2 * k <= k);
-    let (a0, a12) = a.split_at(k);
-    let (a1, a2) = a12.split_at(k);
-    let (b0, b12) = b.split_at(k);
-    let (b1, b2) = b12.split_at(k);
+    let (a0, a2) = (&a[..k], &a[2 * k..]);
+    let (b0, b2) = (&b[..k], &b[2 * k..]);
 
-    // W(0) = w0 and W(infinity) = w4 go straight to their places in `out`.
-    {
-        let (lo, hi) = out.split_at_mut(4 * k);
-        mul(&mut lo[..2 * k], a0, b0, scratch);
-        mul(hi, a2, b2, scratch);
-    }
+    // W(0) = w0 and W(infinity) = w4 go straight to their places in `out`,
+    // and W(1) to the 2k words between them.
+    let (w0, rest) = out.split_at_mut(2 * k);
+    let (p1, w4) = rest.split_at_mut(2 * k);
+    mul(w0, a0, b0, u64::MAX, scratch);
+    mul(w4, a2, b2, last, scratch);
 
     let (px, rest) = scratch.split_at_mut(2 * k + 2);
     let (px1, rest) = rest.split_at_mut(2 * k + 2);
-    let (p1, rest) = rest.split_at_mut(2 * k);
-    let (ea, rest) = rest.split_at_mut(k + 1);
-    let (eb, rest) = rest.split_at_mut(k + 1);
-
-    // W(1), from A(1) = a0 + a1 + a2.
-    evaluate_at_one(&mut ea[..k], a0, a1, a2);
-    evaluate_at_one(&mut eb[..k], b0, b1, b2);
-    mul(p1, &ea[..k], &eb[..k], rest);
-
-    // W(x), from A(x) = a0 + x a1 + x^2 a2, of k + 1 words.
-    evaluate_at_x(ea, a0, a1, a2);
-    evaluate_at_x(eb, b0, b1, b2);
-    mul(px, ea, eb, rest);
-
-    // W(x + 1), from A(x + 1) = a0 + (x + 1) a1 + (x^2 + 1) a2
-    // = A(x) + a1 + a2.
-    xor_into(ea, a1);
-    xor_into(ea, a2);
-    xor_into(eb, b1);
-    xor_into(eb, b2);
-    mul(px1, ea, eb, rest);
+    let (e, rest) = rest.split_at_mut(2 * k + 2);
+    evaluated_products(p1, px, px1, e, a, b, k, last, rest);
 
     // Interpolation. Over GF(2), (x + 1)^2 = x^2 + 1 and
     // (x + 1)^3 = x^3 + x^2 + x + 1, so
     //   W(x + 1) + W(1) = x w1 + x^2 w2 + (x^3 + x^2 + x) w3 + x^4 w4,
     //   W(x) + W(0)     = x w1 + x^2 w2 + x^3 w3 + x^4 w4,
     // and their sum is (x^2 + x) w3.
-    let (w0, w4) = (&out[..2 * k], &out[4 * k..]);
     xor_into(px1, p1);
     xor_into(px, w0);
     xor_into(px1, px);
@@ -159,36 +160,172 @@ pub(crate) fn mul(out: &mut [u64], a: &[u64], b: &[u64], scratch: &mut [u64]) {
     divide_by_x2_plus_x(px);
     let w2 = &px[..2 * k];
     xor_into(p1, w2);
-    let w1 = &*p1;
+    let w1 = p1;
 
-    // `out` holds w0 in words [0, 2k) and w4 from 4k on; the middle is
-    // still unwritten. Put w2 there, then add w1 at word k and w3 at word
-    // 3k. The words of w3 at index n - k and above are zero, and
-    // 2n - 3k >= n - k, so adding the first min(2k, 2n - 3k) words covers
-    // it and stays inside `out`.
-    out[2 * k..4 * k].copy_from_slice(w2);
-    xor_into(&mut out[k..3 * k], w1);
-    let len = (2 * k).min(2 * n - 3 * k);
-    xor_into(&mut out[3 * k..3 * k + len], &w3[..len]);
+    // `out` holds w0 in words [0, 2k), w1 in [2k, 4k) and w4 from 4k on.
+    // Add the low half of w1 at word k, rewrite [2k, 4k) as the high half
+    // of w1 plus w2, and add w3 at word 3k. The words of w3 at index n - k
+    // and above are zero, and 2n - 3k >= n - k, so the part of w3 that
+    // would reach past `out` is zero.
+    let (mid_lo, mid_hi) = w1.split_at_mut(k);
+    xor_into(&mut w0[k..], mid_lo);
+    mid_lo.copy_from_slice(mid_hi);
+    xor_into(mid_lo, &w2[..k]);
+    mid_hi.copy_from_slice(&w2[k..]);
+    xor_into(mid_hi, &w3[..k]);
+    xor_into(w4, &w3[k..]);
 }
 
-/// Sets `e = p0 + p1 + p2`, the value at 1; `p2` may be shorter.
+/// Passes the full product `a * b` to `add` in pieces: `add(offset, piece)`
+/// must add `x^(64 offset) piece` to the result. The pieces sum to the
+/// product, and each lies within its `2n` words.
+///
+/// Contract as for [`mul`], with `scratch.len() >= pieces_scratch_words(n)`
+/// in place of `out`. This is for a caller that reduces the product as it
+/// arrives, so that the full product never has to be stored: the top Toom-3
+/// level keeps its five products in scratch only until they are added.
+pub(crate) fn mul_pieces(
+    a: &[u64],
+    b: &[u64],
+    last: u64,
+    scratch: &mut [u64],
+    mut add: impl FnMut(usize, &[u64]),
+) {
+    let n = a.len();
+    debug_assert_eq!(b.len(), n);
+
+    if n < TOOM_WORDS {
+        let (product, rest) = scratch.split_at_mut(2 * n);
+        mul(product, a, b, last, rest);
+        add(0, product);
+        return;
+    }
+
+    // The split of `mul`.
+    let k = third(n);
+    let m = n - 2 * k;
+    let (a0, a2) = (&a[..k], &a[2 * k..]);
+    let (b0, b2) = (&b[..k], &b[2 * k..]);
+
+    let (p1, rest) = scratch.split_at_mut(2 * k);
+    let (px, rest) = rest.split_at_mut(2 * k + 2);
+    let (px1, rest) = rest.split_at_mut(2 * k + 2);
+    let (e, rest) = rest.split_at_mut(2 * k + 2);
+    evaluated_products(p1, px, px1, e, a, b, k, last, rest);
+
+    // W(0) and W(infinity), in turn in the space of the evaluations: each is
+    // added to the result and taken out of the other three products, which
+    // leaves
+    //   W(1)     + w0 + w4             = w1 + w2 + w3,
+    //   W(x)     + w0 + x^4 w4         = x w1 + x^2 w2 + x^3 w3,
+    //   W(x + 1) + w0 + (x^4 + 1) w4   = (x + 1) w1 + (x^2 + 1) w2
+    //                                    + (x^3 + x^2 + x + 1) w3.
+    let w0 = &mut e[..2 * k];
+    mul(w0, a0, b0, u64::MAX, rest);
+    xor_into(p1, w0);
+    xor_into(px, w0);
+    xor_into(px1, w0);
+    add(0, w0);
+    let w4 = &mut e[..2 * m];
+    mul(w4, a2, b2, last, rest);
+    xor_into(p1, w4);
+    add_shifted::<4>(px, w4);
+    xor_into(px1, w4);
+    add_shifted::<4>(px1, w4);
+    add(4 * k, w4);
+
+    // The sum of the three is (x^2 + x) w3. The words of w3 at index n - k
+    // and above are zero, and only those below 2n - 3k lie within the
+    // product.
+    xor_into(px1, px);
+    xor_into(px1, p1);
+    divide_by_x2_plus_x(px1);
+    let w3 = &px1[..2 * k];
+    add(3 * k, &w3[..(2 * k).min(2 * n - 3 * k)]);
+
+    // With w1 + w2 from the first, x^3 w3 and x (w1 + w2) added to the
+    // second leave (x^2 + x) w2.
+    xor_into(p1, w3);
+    add_shifted::<3>(px, w3);
+    add_shifted::<1>(px, p1);
+    divide_by_x2_plus_x(px);
+    let w2 = &px[..2 * k];
+    add(2 * k, w2);
+    xor_into(p1, w2);
+    add(k, p1);
+}
+
+/// Writes W(1) into `p1` (`2k` words), W(x) into `px` and W(x + 1) into
+/// `px1` (`2k + 2` words each), the products of the values of `a` and `b`
+/// at those points under the split of [`mul`]. The values go in `e`
+/// (`2k + 2` words), and `scratch` must hold [`scratch_words`] of `k + 1`.
+///
+/// Inlined, so that a Toom-3 level takes one stack frame rather than two.
+#[inline(always)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the buffers of one Toom-3 level, kept apart for the borrow checker"
+)]
+fn evaluated_products(
+    p1: &mut [u64],
+    px: &mut [u64],
+    px1: &mut [u64],
+    e: &mut [u64],
+    a: &[u64],
+    b: &[u64],
+    k: usize,
+    last: u64,
+    scratch: &mut [u64],
+) {
+    let (a0, a12) = a.split_at(k);
+    let (a1, a2) = a12.split_at(k);
+    let (b0, b12) = b.split_at(k);
+    let (b1, b2) = b12.split_at(k);
+    let (ea, eb) = e.split_at_mut(k + 1);
+
+    // W(1), from A(1) = a0 + a1 + a2.
+    evaluate_at_one(&mut ea[..k], a0, a1, a2, last);
+    evaluate_at_one(&mut eb[..k], b0, b1, b2, last);
+    mul(p1, &ea[..k], &eb[..k], u64::MAX, scratch);
+
+    // W(x), from A(x) = a0 + x a1 + x^2 a2, of k + 1 words.
+    evaluate_at_x(ea, a0, a1, a2, last);
+    evaluate_at_x(eb, b0, b1, b2, last);
+    mul(px, ea, eb, u64::MAX, scratch);
+
+    // W(x + 1), from A(x + 1) = a0 + (x + 1) a1 + (x^2 + 1) a2
+    // = A(x) + a1 + a2.
+    xor_into(ea, a1);
+    xor_masked(ea, a2, last);
+    xor_into(eb, b1);
+    xor_masked(eb, b2, last);
+    mul(px1, ea, eb, u64::MAX, scratch);
+}
+
+/// Sets `e = p0 + p1 + p2`, the value at 1; `p2` may be shorter, and its
+/// last word is read through `last`.
 #[inline(never)]
-fn evaluate_at_one(e: &mut [u64], p0: &[u64], p1: &[u64], p2: &[u64]) {
+fn evaluate_at_one(e: &mut [u64], p0: &[u64], p1: &[u64], p2: &[u64], last: u64) {
     e.copy_from_slice(p0);
     xor_into(e, p1);
-    xor_into(e, p2);
+    xor_masked(e, p2, last);
 }
 
 /// Sets `e = p0 + x p1 + x^2 p2`, the value at `x`, where `e` has one word
-/// more than `p0` and `p1`, and `p2` may be shorter.
+/// more than `p0` and `p1`, and `p2` may be shorter; the last word of `p2`
+/// is read through `last`.
 #[inline(never)]
-fn evaluate_at_x(e: &mut [u64], p0: &[u64], p1: &[u64], p2: &[u64]) {
+fn evaluate_at_x(e: &mut [u64], p0: &[u64], p1: &[u64], p2: &[u64], last: u64) {
     let (low, top) = e.split_at_mut(p0.len());
     low.copy_from_slice(p0);
     top.fill(0);
     add_shifted::<1>(e, p1);
     add_shifted::<2>(e, p2);
+    // Take the masked-off bits of p2 back out.
+    let j = p2.len() - 1;
+    let off = p2[j] & !last;
+    e[j] ^= off << 2;
+    e[j + 1] ^= off >> 62;
 }
 
 /// Adds `x^S src` to `dst`, which needs at least one word more than `src`.
@@ -245,10 +382,20 @@ fn xor_into(dst: &mut [u64], src: &[u64]) {
     }
 }
 
+/// [`xor_into`], with the last word of `src` read through the mask `last`.
+fn xor_masked(dst: &mut [u64], src: &[u64], last: u64) {
+    xor_into(dst, src);
+    let j = src.len() - 1;
+    dst[j] ^= src[j] & !last;
+}
+
 #[cfg(test)]
 mod tests {
     extern crate alloc;
-    use super::{TOOM_WORDS, divide_by_x2_plus_x, mul, scratch_words, third};
+    use super::{
+        TOOM_WORDS, divide_by_x2_plus_x, mul, mul_pieces, pieces_scratch_words, scratch_words,
+        third,
+    };
     use crate::karatsuba;
     use alloc::{vec, vec::Vec};
 
@@ -307,31 +454,69 @@ mod tests {
         }
     }
 
+    /// The operands with the last word masked by `last`.
+    fn masked(x: &[u64], last: u64) -> Vec<u64> {
+        let mut x = x.to_vec();
+        let n = x.len();
+        x[n - 1] &= last;
+        x
+    }
+
+    /// Around the threshold, odd sizes and sizes not divisible by 3, two
+    /// and three Toom levels, and the HQC and BIKE word counts.
+    fn sizes() -> Vec<usize> {
+        let t = TOOM_WORDS;
+        let mut sizes = vec![1, 5, t - 1, t, t + 1, t + 2, t + 3, 2 * t + 1];
+        sizes.extend([3 * t - 4, 3 * t - 3, 3 * t - 2, 3 * t + 1, 9 * t - 5]);
+        sizes.extend([193, 277, 386, 561, 641, 901]);
+        sizes
+    }
+
     #[test]
     fn toom_matches_reference() {
         let mut state = 0x2545_f491_4f6c_dd1d;
-        let t = TOOM_WORDS;
-        // Around the threshold, odd sizes and sizes not divisible by 3, two
-        // and three Toom levels, and the HQC and BIKE word counts.
-        let mut sizes = vec![t - 1, t, t + 1, t + 2, t + 3, 2 * t + 1];
-        sizes.extend([3 * t - 4, 3 * t - 3, 3 * t - 2, 3 * t + 1, 9 * t - 5]);
-        sizes.extend([193, 277, 386, 561, 641, 901]);
-        for &n in &sizes {
+        for n in sizes() {
             let a: Vec<u64> = (0..n).map(|_| next(&mut state)).collect();
             let b: Vec<u64> = (0..n).map(|_| next(&mut state)).collect();
-            // Dirty output and scratch: mul must not depend on prior contents.
-            let mut got = vec![u64::MAX; 2 * n];
-            let mut scratch = vec![0x5555_5555_5555_5555u64; scratch_words(n).unwrap()];
-            mul(&mut got, &a, &b, &mut scratch);
-            assert_eq!(got, reference(&a, &b), "n = {n}");
+            for last in [u64::MAX, 0, (1 << 37) - 1] {
+                // Dirty output and scratch: mul must not depend on prior
+                // contents.
+                let mut got = vec![u64::MAX; 2 * n];
+                let mut scratch = vec![0x5555_5555_5555_5555u64; scratch_words(n).unwrap()];
+                mul(&mut got, &a, &b, last, &mut scratch);
+                let want = reference(&masked(&a, last), &masked(&b, last));
+                assert_eq!(got, want, "n = {n}, last = {last:#x}");
+            }
         }
         // Operands with every bit set, where every carry is taken.
+        let t = TOOM_WORDS;
         for n in [t, 3 * t - 2] {
             let ones = vec![u64::MAX; n];
             let mut got = vec![0; 2 * n];
             let mut scratch = vec![u64::MAX; scratch_words(n).unwrap()];
-            mul(&mut got, &ones, &ones, &mut scratch);
+            mul(&mut got, &ones, &ones, u64::MAX, &mut scratch);
             assert_eq!(got, reference(&ones, &ones), "all ones, n = {n}");
+        }
+    }
+
+    #[test]
+    fn pieces_sum_to_the_product() {
+        let mut state = 0x6a09_e667_f3bc_c908;
+        for n in sizes() {
+            let a: Vec<u64> = (0..n).map(|_| next(&mut state)).collect();
+            let b: Vec<u64> = (0..n).map(|_| next(&mut state)).collect();
+            for last in [u64::MAX, (1 << 37) - 1] {
+                let mut got = vec![0u64; 2 * n];
+                let mut scratch = vec![u64::MAX; pieces_scratch_words(n).unwrap()];
+                mul_pieces(&a, &b, last, &mut scratch, |offset, piece| {
+                    assert!(offset + piece.len() <= 2 * n, "piece within the product");
+                    for (g, p) in got[offset..].iter_mut().zip(piece) {
+                        *g ^= p;
+                    }
+                });
+                let want = reference(&masked(&a, last), &masked(&b, last));
+                assert_eq!(got, want, "n = {n}, last = {last:#x}");
+            }
         }
     }
 
@@ -341,13 +526,22 @@ mod tests {
         // level, which is exact only if it is at least what k words need.
         for n in TOOM_WORDS..4000 {
             let k = third(n);
-            let level = 8 * k + 6 + scratch_words(k + 1).unwrap();
+            let level = 6 * k + 6 + scratch_words(k + 1).unwrap();
             assert_eq!(scratch_words(n), Some(level), "n = {n}");
             assert!(scratch_words(k).unwrap() <= level, "n = {n}");
+            let pieces = 8 * k + 6 + scratch_words(k + 1).unwrap();
+            assert_eq!(pieces_scratch_words(n), Some(pieces), "n = {n}");
         }
         for n in 0..TOOM_WORDS {
             assert_eq!(scratch_words(n), karatsuba::scratch_words(n));
+            let pieces = 2 * n + scratch_words(n).unwrap();
+            assert_eq!(pieces_scratch_words(n), Some(pieces), "n = {n}");
+        }
+        // Scratch grows with length, across the threshold too.
+        for n in 1..4000 {
+            assert!(scratch_words(n - 1) <= scratch_words(n), "n = {n}");
         }
         assert_eq!(scratch_words(usize::MAX), None);
+        assert_eq!(pieces_scratch_words(usize::MAX), None);
     }
 }

@@ -201,6 +201,73 @@ fn dirty_output_and_oversized_scratch() {
 }
 
 #[test]
+fn matches_naive_around_every_threshold_with_dirty_buffers() {
+    // Word counts at and around the base cases (3 and 8 words), the Toom-3
+    // threshold (28 words) and the second Toom-3 level (from 79 words), each
+    // with a partial and a whole last word.
+    let mut state = 0x0f1e_2d3c_4b5a_6978;
+    for w in [
+        2, 3, 4, 7, 8, 9, 16, 17, 27, 28, 29, 30, 55, 56, 78, 79, 80, 81, 82, 83, 85,
+    ] {
+        for r in [64 * (w - 1) + 1, 64 * w - 7, 64 * w] {
+            let ring = Ring::new(r).unwrap();
+            assert_eq!(ring.words(), w);
+            let pad = padding_mask(r);
+            let a = random(w, &mut state);
+            let b = random(w, &mut state);
+            let c = random(w, &mut state);
+            let clean = |v: &[u64]| {
+                let mut v = v.to_vec();
+                v[w - 1] &= !pad;
+                v
+            };
+            let want = naive(r, &clean(&a), &clean(&b));
+            let n = ring.scratch_words();
+
+            // Dirty input padding, output and scratch, and a scratch tail
+            // that must stay untouched.
+            let mut out = vec![u64::MAX; w];
+            let mut scratch = vec![0xa5a5_a5a5_a5a5_a5a5u64; n + 3];
+            ring.mul(&mut out, &a, &b, &mut scratch).unwrap();
+            assert_eq!(out, want, "mul, r = {r}");
+            assert!(scratch[..n].iter().all(|&x| x == 0), "wiped, r = {r}");
+            assert!(scratch[n..].iter().all(|&x| x == 0xa5a5_a5a5_a5a5_a5a5));
+
+            let mut acc = c.clone();
+            scratch.fill(u64::MAX);
+            ring.mul_acc(&mut acc, &a, &b, &mut scratch).unwrap();
+            let sum: Vec<u64> = clean(&c).iter().zip(&want).map(|(x, y)| x ^ y).collect();
+            assert_eq!(acc, sum, "mul_acc, r = {r}");
+            assert!(scratch[..n].iter().all(|&x| x == 0), "wiped, r = {r}");
+        }
+    }
+}
+
+#[test]
+fn scratch_is_about_four_words_per_word() {
+    // The documented bound of `Ring::scratch_words`.
+    for r in (1..20_000)
+        .step_by(61)
+        .chain([12323, 17669, 24659, 35851, 40973, 57637])
+    {
+        let ring = Ring::new(r).unwrap();
+        assert!(
+            10 * ring.scratch_words() <= 41 * ring.words(),
+            "r = {r}: {} words",
+            ring.scratch_words()
+        );
+    }
+}
+
+/// With the smaller scratch, `Ring::new` accepts `r` whose `r - 2` has bit
+/// 31 set on 32-bit targets, such as this prime with 2 primitive.
+#[cfg(target_pointer_width = "32")]
+#[test]
+fn accepts_r_with_the_top_bit_set_on_32_bit() {
+    assert!(Ring::new(2_147_483_659).is_ok());
+}
+
+#[test]
 fn rejects_zero_degree_and_overflow() {
     assert_eq!(Ring::new(0), Err(Error::InvalidDegree));
     assert_eq!(Ring::new(usize::MAX), Err(Error::InvalidDegree));

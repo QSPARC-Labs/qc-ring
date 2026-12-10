@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - HQC and BIKE examples in the crate docs.
 
+### Changed
+- `Ring::mul` and `Ring::mul_acc` need about 55% less scratch: 26.7 KB
+  instead of 58.1 KB at r = 57637 on 32-bit targets ([#8]).
+  `Ring::invert_scratch_words` shrinks by the same amount.
+- `Ring::new` checks that the scratch of `Ring::invert`, now the largest
+  buffer, fits in a slice.
+
 ### Security
 - The timing harness stages inputs the same way for both classes and sets
   DIT explicitly on AArch64. The CI timing check fails when a leak control
@@ -36,6 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 [#1]: https://github.com/QSPARC-Labs/qc-ring/pull/1
 [#2]: https://github.com/QSPARC-Labs/qc-ring/pull/2
 [#3]: https://github.com/QSPARC-Labs/qc-ring/pull/3
+[#8]: https://github.com/QSPARC-Labs/qc-ring/issues/8
 [#13]: https://github.com/QSPARC-Labs/qc-ring/pull/13
 [#14]: https://github.com/QSPARC-Labs/qc-ring/pull/14
 [#15]: https://github.com/QSPARC-Labs/qc-ring/pull/15
