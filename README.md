@@ -17,7 +17,7 @@ quasi-cyclic code-based cryptography such as HQC and BIKE.
 - Coefficient `x^i` is bit `i % 64` of word `i / 64`. Padding bits above
   `x^(r-1)` are ignored on input and cleared on output.
 - Checked against a naive reference for every `r` up to 300, and against
-  SageMath for 21 ring lengths, including those of HQC.
+  SageMath for 24 ring lengths, including those of HQC.
 
 ```rust
 use qc_ring::Ring;
@@ -37,10 +37,11 @@ assert_eq!(out, [1, 0]);
 
 This crate has not been independently audited. **USE AT YOUR OWN RISK!**
 
-It is designed to run in time independent of operand values, but timing
-measurements on one AArch64 CPU found a difference between all-zero and random
-operands, with the cause unresolved. A test with sparse operands, like HQC and
-BIKE secrets, detected no leak on that CPU. See the crate documentation for
+It is designed to run in time independent of operand values, with no
+multiply or divide instructions. Valgrind Memcheck finds no operand-dependent
+branch or memory access on x86-64 and i686, and timing tests on x86-64
+detect no leak. On one AArch64 CPU, an all-zero operand timed differently
+from a random one, with the cause unresolved. See the crate documentation for
 what has and has not been checked before using it on secret data.
 
 ## Minimum Supported Rust Version

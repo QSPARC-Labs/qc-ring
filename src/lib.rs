@@ -39,36 +39,55 @@
 //!
 //! The sequence of operations is designed to depend only on `r`, never on
 //! operand values: no branches, early exits, or memory indices derived from
-//! operands. What has been checked (2026-12-09, Rust 1.100.1, release):
+//! operands, and no multiply or divide instructions, whose timing depends on
+//! their operands on some cores (such as Cortex-M3 and RV32I). Every mask
+//! passes through [`core::hint::black_box`], so the optimizer cannot turn it
+//! back into a branch. What has been checked (Rust 1.100.1, release):
 //!
+//! - **Instructions** (`ct/check-instructions.sh`): the library for
+//!   `thumbv7m-none-eabi`, `thumbv7em-none-eabi`, `riscv32i-unknown-none-elf`
+//!   and `riscv32imc-unknown-none-elf` contains no multiply or divide
+//!   instruction and calls no multiply, divide or shift helper. A planted
+//!   multiply and divide were caught on Cortex-M3 and RV32I.
+//! - **Valgrind Memcheck** (`ct/check-memcheck.sh`), on
+//!   `x86_64-unknown-linux-gnu` and `i686-unknown-linux-gnu`: with both
+//!   operands marked secret, no branch, conditional move or memory address
+//!   depends on them, for `r` from 1 to 17669 with dense, all-zero and
+//!   sparse operands. A planted early exit on a zero word was reported on
+//!   both targets.
 //! - **Assembly, by hand,** on `aarch64-apple-darwin`,
-//!   `x86_64-unknown-linux-gnu` and `thumbv7em-none-eabi`: in the word
-//!   product, masks are built without branches (`bt`/`sbb`, `negs`/`ngc`,
-//!   `rsbs`/`sbcs`), and every conditional branch or select tests the public
-//!   loop counter. Another compiler version may differ. To repeat the check,
-//!   run `cargo rustc --release --lib --target <target> -- --emit asm`.
-//! - **Timing, dudect-style** (`examples/ct_timing.rs`), on one AArch64 CPU
-//!   with DIT (Arm's Data Independent Timing mode) off, `r = 17669`, 60,000
-//!   samples per run (`ct_timing 17669 60000 dense`, then `zero`): a fixed
-//!   dense `b` against a random `b` gave max |t| of 0.99 and 1.30 (no leak
-//!   detected), but an all-zero `b` against a random `b` gave 7.35 and 8.05,
-//!   above the 4.5 threshold. The cause is unresolved: the CPU may time zero
-//!   words differently, or the harness may favor one class. Whether DIT
-//!   removes the difference has not been tested, and no other CPU has been
-//!   measured.
+//!   `x86_64-unknown-linux-gnu` and `thumbv7em-none-eabi`: masks are built
+//!   without branches (`bt`/`sbb`, `negs`/`ngc`, `rsbs`/`sbcs`), and every
+//!   conditional branch or select tests a public loop counter. Another
+//!   compiler version may differ. To repeat the check, run
+//!   `cargo rustc --release --lib --target <target> -- --emit asm`.
+//! - **Timing, dudect-style** (`examples/ct_timing.rs`), `r = 17669`, 60,000
+//!   samples per run. The harness has two controls: `leak` (a multiply that
+//!   skips zero words, which must be flagged) and `null` (the same input in
+//!   both classes, which must not be).
+//!   - x86-64 (Intel Core Ultra 5 238V): `leak` max |t| 32,147 (flagged),
+//!     `null` 1.66; fixed all-zero, dense and sparse `b` against random `b`
+//!     gave 0.82, 1.51 and 1.92, and all-zero with the caches evicted before
+//!     each call 1.06. No leak detected.
+//!   - AArch64 (one Apple CPU, DIT off, before the barrier and the controls
+//!     were added): fixed dense and sparse `b` gave at most 1.30 and 1.21,
+//!     but all-zero `b` against random `b` gave 7.35 and 8.05, above the 4.5
+//!     threshold. The cause is unresolved. One candidate is the CPU's
+//!     data-memory-dependent prefetcher, which reacts to operand words that
+//!     look like pointers (random words can, zero words cannot) and which
+//!     DIT turns off on recent Apple CPUs. This has not been rerun with DIT
+//!     on or with the controls.
 //!
 //! The secrets of HQC and BIKE are sparse, so most of their words are zero.
-//! On the same CPU, a fixed sparse `b` against a random sparse `b` of the
-//! same weight (66, `ct_timing 17669 60000 sparse`) gave max |t| of 0.71 and
-//! 1.21 (no leak detected). Until the zero-operand difference is explained
-//! and other CPUs are measured, do not rely on this crate to hide secret
-//! operands from a timing adversary.
+//! Until the AArch64 result is explained, do not rely on this crate to hide
+//! secret operands from a timing adversary on that platform.
 //!
 //! # Status
 //!
 //! Prototype. No independent review. Not for production use.
 
 #![no_std]
+#![forbid(unsafe_code)]
 
 mod clmul;
 mod karatsuba;

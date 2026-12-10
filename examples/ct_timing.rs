@@ -9,6 +9,24 @@
 //!   secret weight), random `b` of the same weight. This is the case that
 //!   matters for HQC and BIKE secrets.
 //!
+//! Two controls check the harness itself, on the `zero` inputs:
+//!
+//! - `null`: both classes multiply by the same fixed random `b`, so only the
+//!   class label differs. Any leak reported here comes from the harness or
+//!   the machine, not from `Ring::mul`.
+//! - `leak`: times a deliberately leaky multiply that skips the zero words of
+//!   `b`. The harness must report a leak here; if it does not, a pass in the
+//!   other modes means little.
+//!
+//! Before each timed call the harness can evict the caches by writing
+//! [`SCRUB_BYTES`] of memory (`scrub` as the fifth argument), so that both
+//! classes start from the same cache state.
+//!
+//! On AArch64, `dit` as the sixth argument sets the DIT bit (Data
+//! Independent Timing) for the measuring thread first, and the run exits
+//! with status 2 if the CPU lacks DIT. Pass `-` as the fifth argument to keep
+//! the caches as they are.
+//!
 //! Classes are interleaved at random, both prepare their input the same way,
 //! and Welch's t statistic is computed on all samples and below several
 //! percentile cut-offs.
@@ -19,8 +37,9 @@
 //! only that this machine, compiler and sample count detected no leak.
 //!
 //! Run on an idle machine:
-//! `cargo run --release --example ct_timing -- [r] [samples] [mode] [weight]`.
-//! Defaults: `r = 1000`, 200,000 samples, `zero`.
+//! `cargo run --release --example ct_timing -- [r] [samples] [mode] [weight] [scrub|-] [dit]`.
+//! Defaults: `r = 1000`, 200,000 samples, `zero`, weight 66, no scrub, DIT as the
+//! system left it.
 //! Exit status: 0 no leak detected, 1 leak suspected, 2 inconclusive.
 
 #![allow(
@@ -44,6 +63,20 @@ const THRESHOLD: f64 = 4.5;
 
 /// Percentile cut-offs, a short version of dudect's cropping of slow outliers.
 const CROPS: [f64; 5] = [100.0, 99.0, 90.0, 75.0, 50.0];
+
+/// Bytes written before each timed call in `scrub` runs: larger than the L2
+/// cache of most current cores.
+const SCRUB_BYTES: usize = 4 << 20;
+
+/// The leaky multiply of the `leak` control: `Ring::mul`, but zero words of
+/// `b` skip their share of the work, as a naive sparse multiply would.
+fn leaky_mul(ring: &Ring, out: &mut [u64], a: &[u64], b: &[u64], scratch: &mut [u64]) {
+    if b.iter().all(|&w| w == 0) {
+        out.fill(0);
+        return;
+    }
+    ring.mul(out, a, b, scratch).expect("lengths");
+}
 
 struct Rng(u64);
 
@@ -125,6 +158,25 @@ fn analyze(class0: &[f64], class1: &[f64]) -> (Vec<(f64, Option<f64>)>, Verdict)
     (rows, verdict)
 }
 
+/// Sets the DIT bit for this thread; `false` if the CPU lacks DIT.
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code, reason = "one MSR instruction, the only way to set DIT")]
+fn enable_dit() -> bool {
+    if !std::arch::is_aarch64_feature_detected!("dit") {
+        return false;
+    }
+    // SAFETY: `msr DIT, #1` only changes this thread's timing mode; the CPU
+    // supports it (checked above). It is written as its encoding so that it
+    // assembles for targets whose baseline lacks DIT.
+    unsafe { core::arch::asm!(".inst 0xd503415f", options(nomem, nostack, preserves_flags)) };
+    true
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn enable_dit() -> bool {
+    false
+}
+
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let r: usize = args.next().map_or(1000, |s| s.parse().expect("r"));
@@ -136,12 +188,19 @@ fn main() -> ExitCode {
     let w = ring.words();
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     let a: Vec<u64> = (0..w).map(|_| rng.next()).collect();
+    let scrub = args.next().is_some_and(|s| s == "scrub");
+    let dit = args.next().is_some_and(|s| s == "dit");
+    if dit && !enable_dit() {
+        println!("inconclusive: DIT requested but not available on this CPU");
+        return ExitCode::from(2);
+    }
     let fixed: Vec<u64> = match mode.as_str() {
-        "zero" => vec![0u64; w],
-        "dense" => (0..w).map(|_| rng.next()).collect(),
+        "zero" | "leak" => vec![0u64; w],
+        "dense" | "null" => (0..w).map(|_| rng.next()).collect(),
         "sparse" => sparse(r, weight, &mut rng),
-        other => panic!("unknown mode {other}; use zero, dense or sparse"),
+        other => panic!("unknown mode {other}; use zero, dense, sparse, null or leak"),
     };
+    let mut evict = vec![0u8; if scrub { SCRUB_BYTES } else { 0 }];
     let mut b = vec![0u64; w];
     let mut out = vec![0u64; w];
     let mut scratch = vec![0u64; ring.scratch_words()];
@@ -161,16 +220,28 @@ fn main() -> ExitCode {
         } else {
             (0..w).map(|_| rng.next()).collect()
         };
-        b.copy_from_slice(if class == 0 { &fixed } else { &fresh });
+        // In the null control both classes use the fixed input.
+        let use_fixed = class == 0 || mode == "null";
+        b.copy_from_slice(if use_fixed { &fixed } else { &fresh });
+        if scrub {
+            for (i, byte) in evict.iter_mut().enumerate() {
+                *byte = byte.wrapping_add(i as u8);
+            }
+            core::hint::black_box(&evict);
+        }
         let start = Instant::now();
-        ring.mul(&mut out, &a, &b, &mut scratch).expect("lengths");
+        if mode == "leak" {
+            leaky_mul(&ring, &mut out, &a, &b, &mut scratch);
+        } else {
+            ring.mul(&mut out, &a, &b, &mut scratch).expect("lengths");
+        }
         let t = start.elapsed().as_nanos() as f64;
         core::hint::black_box(&out);
         times[class].push(t);
     }
 
     println!(
-        "r = {r}, mode = {mode}, samples = {samples} (class 0: {}, class 1: {})",
+        "r = {r}, mode = {mode}, scrub = {scrub}, dit = {dit}, samples = {samples} (class 0: {}, class 1: {})",
         times[0].len(),
         times[1].len()
     );

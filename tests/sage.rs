@@ -45,5 +45,5 @@ fn agrees_with_sage() {
         count += 1;
     }
     // 21 values of r, 6 vectors each: guards against an empty or truncated file.
-    assert_eq!(count, 21 * 6);
+    assert_eq!(count, 24 * 6);
 }

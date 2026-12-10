@@ -52,3 +52,47 @@ jobs:
       - run: rustup toolchain install
       - run: rustup target add thumbv7em-none-eabi
       - run: cargo build --locked --release --target thumbv7em-none-eabi
+
+  # No multiply or divide instruction or helper on cores where they are
+  # variable time (Cortex-M3, RV32I).
+  instructions:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install
+      - run: rustup component add llvm-tools
+      - run: rustup target add thumbv7m-none-eabi riscv32i-unknown-none-elf riscv32imc-unknown-none-elf thumbv7em-none-eabi
+      - run: ct/check-instructions.sh
+
+  # No branch or memory address that depends on an operand.
+  memcheck:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        target: [x86_64-unknown-linux-gnu, i686-unknown-linux-gnu]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: sudo apt-get update && sudo apt-get install -y valgrind gcc-multilib
+      - run: rustup toolchain install
+      - run: rustup target add ${{ matrix.target }}
+      - run: ct/check-memcheck.sh ${{ matrix.target }}
+
+  # dudect-style timing on Apple silicon, DIT off and on. Shared runners are
+  # noisy, so this job reports and does not fail the build: trust a run only
+  # if the null control passes and the leak control is flagged.
+  timing-aarch64:
+    runs-on: macos-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install
+      - run: cargo build --locked --release --example ct_timing
+      - name: Timing
+        run: |
+          sysctl -n machdep.cpu.brand_string
+          for dit in "" dit; do
+            for mode in leak null zero dense sparse; do
+              target/release/examples/ct_timing 17669 60000 "$mode" 66 - $dit \
+                | grep -E 'mode|max|inconclusive' || true
+            done
+          done

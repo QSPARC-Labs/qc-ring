@@ -1,0 +1,15 @@
+[package]
+name = "qc-ring-memcheck"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Valgrind Memcheck harness: checks that Ring::mul never branches on or indexes memory by its operands"
+
+[dependencies]
+qc-ring = { path = "../.." }
+
+# Not part of the qc-ring workspace.
+[workspace]
+
+[profile.release]
+debug = "line-tables-only"
