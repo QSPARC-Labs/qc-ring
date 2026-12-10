@@ -166,7 +166,7 @@ jobs:
 
   # No branch or memory address that depends on an operand.
   memcheck:
-    name: memcheck (${{ matrix.target }} ${{ matrix.features }})
+    name: memcheck (${{ matrix.target }}${{ matrix.features && format(' {0}', matrix.features) || '' }})
     # Pinned to Ubuntu 24.04 (Valgrind 3.22): Valgrind 3.26 on 26.04 stops
     # with SIGILL in its 32-bit calloc, and some 26.04 runner images lack
     # the Ubuntu package sources.
