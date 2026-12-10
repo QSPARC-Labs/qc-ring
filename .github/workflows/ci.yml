@@ -108,6 +108,27 @@ jobs:
       - run: rustup target add ${{ matrix.target }}
       - run: ct/check-memcheck.sh ${{ matrix.target }}
 
+  # BINSEC, through cargo-checkct, on the compiled code for Cortex-M3 and
+  # RV32I: no branch, memory address, or multiply or divide operand that
+  # depends on a secret input. The action only installs binsec (cached
+  # across runs) and cargo-checkct.
+  checkct:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install
+      - run: rustup target add thumbv7m-none-eabi riscv32i-unknown-none-elf
+      - uses: Ledger-Donjon/cargo-checkct@85271e5ce9eab9ba895c62c8b5d4129810a635a0 # main, 2026-10-08
+        with:
+          setup-only: true
+          ocaml-version: 5.4.1
+          binsec-version: 0.11.3
+          unisim-archisec-version: 0.0.14
+        # cargo-checkct itself is not built with -Dwarnings.
+        env:
+          RUSTFLAGS: ""
+      - run: ct/check-checkct.sh
+
   # dudect-style timing on Apple silicon, DIT off and on. Shared runners are
   # noisy, so this job reports and does not fail the build: trust a run only
   # if the null control passes and the leak control is flagged. mul_acc and

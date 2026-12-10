@@ -40,8 +40,9 @@ This crate has not been independently audited. **USE AT YOUR OWN RISK!**
 
 It is designed to run in time independent of operand values, with no
 multiply or divide instructions. Valgrind Memcheck finds no operand-dependent
-branch or memory access on x86-64 and i686, and timing tests on x86-64
-detect no leak. An earlier version timed an all-zero operand differently
+branch or memory access on x86-64 and i686, BINSEC finds none in the
+compiled code for Cortex-M3 and RV32I, and timing tests on x86-64 detect no
+leak. An earlier version timed an all-zero operand differently
 from a random one on one AArch64 CPU, with the cause unresolved. See the
 crate documentation for what has and has not been checked before using it
 on secret data, and [SECURITY.md](SECURITY.md) for how to report a

@@ -96,6 +96,13 @@
 //!   both targets. The other operations, with every element input
 //!   secret, were checked at `r` = 83, 4096 and 12323 (`invert` at 83 and
 //!   12323); a planted branch in `square_n` was reported.
+//! - **BINSEC** (`ct/check-checkct.sh`, through cargo-checkct), on the
+//!   compiled code for `thumbv7m-none-eabi` and `riscv32i-unknown-none-elf`:
+//!   with every element input secret, no branch, memory address, or
+//!   multiply or divide operand depends on them, for `mul`, `mul_acc`,
+//!   `square`, `square_n` and `invert` at `r = 83` and `mul` at
+//!   `r = 17669`. Planted branches in `square` and in the Karatsuba
+//!   recursion, and a planted multiply, were reported on both targets.
 //! - **Bare metal under QEMU** (`ct/check-qemu.sh`), on
 //!   `riscv32i-unknown-none-elf` and `thumbv7m-none-eabi`: the product is
 //!   checked on the target, and instructions per call are reported.

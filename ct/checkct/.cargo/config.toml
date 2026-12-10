@@ -1,0 +1,8 @@
+# The cores where the instruction scan and a manual read of the compiler
+# output were the only constant-time checks. Unlike the cargo-checkct
+# template, this builds with the toolchain pinned in rust-toolchain.toml at
+# the repository root and its prebuilt core, not with nightly and build-std,
+# so BINSEC checks the code that toolchain emits.
+[build]
+target = ["thumbv7m-none-eabi", "riscv32i-unknown-none-elf"]
+rustflags = ["-D", "warnings"]
