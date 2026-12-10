@@ -35,20 +35,24 @@
 //!   a naive implementation would. The harness must report a leak here; if
 //!   it does not, a pass in the other modes means little.
 //!
-//! Before each timed call the harness can evict the caches by writing
-//! [`SCRUB_BYTES`] of memory (`scrub` as the fifth argument), so that both
-//! classes start from the same cache state.
+//! Before each timed call the harness can write [`SCRUB_BYTES`] of memory
+//! (`scrub` as the fifth argument) to evict as much of the caches as that
+//! can, the same way for both classes.
 //!
-//! On AArch64, `dit` as the sixth argument sets the DIT bit (Data
-//! Independent Timing) for the measuring thread first, and the run exits
-//! with status 2 if the CPU lacks DIT. Pass `-` as the fifth argument to keep
-//! the caches as they are.
+//! On AArch64 CPUs with DIT (Data Independent Timing), the harness sets
+//! the DIT bit of the measuring thread explicitly and reads it back: on with
+//! `dit` as the sixth argument, off otherwise, so a run without `dit` does
+//! not inherit DIT from its parent. With `dit` on a CPU without DIT the run
+//! prints [`NO_DIT`] and exits with status 2. Pass `-` as the fifth argument
+//! to keep the caches as they are.
 //!
-//! Classes are interleaved at random, both prepare their input the same way,
-//! and Welch's t statistic is computed on all samples and below several
+//! Classes are interleaved at random. Inputs are prepared in batches of
+//! [`BATCH`] before timing, each written into its own table slot in the same
+//! way whatever its class, so that both classes reach the timed call
+//! through the same memory accesses. Welch's t statistic is computed on all samples and below several
 //! percentile cut-offs.
 //!
-//! |t| > 4.5 is the dudect threshold for a leak. A cut-off with fewer than
+//! |t| > 4.5, the threshold common in leakage assessment, counts as a leak. A cut-off with fewer than
 //! [`MIN_PER_CLASS`] samples in either class, or an undefined statistic, is
 //! skipped; if every cut-off is skipped the run is inconclusive. A pass shows
 //! only that this machine, compiler and sample count detected no leak.
@@ -57,7 +61,7 @@
 //! `cargo run --release --example ct_timing -- [r] [samples] [[op:]mode] [weight] [scrub|-] [dit]`,
 //! for example `ct_timing 12323 20000 invert:sparse 71`.
 //! Defaults: `r = 1000`, 200,000 samples, `mul:zero`, weight 66, no scrub,
-//! DIT as the system left it.
+//! DIT off where the CPU has it.
 //! Exit status: 0 no leak detected, 1 leak suspected, 2 inconclusive.
 
 #![allow(
@@ -83,6 +87,11 @@ const THRESHOLD: f64 = 4.5;
 
 /// Percentile cut-offs, a short version of dudect's cropping of slow outliers.
 const CROPS: [f64; 5] = [100.0, 99.0, 90.0, 75.0, 50.0];
+
+/// Inputs prepared ahead of timing at a time. Preparing them in the timed
+/// loop let the fixed and the fresh input reach the call in different cache
+/// states, which a run with `scrub` reported as a leak in a fast operation.
+const BATCH: usize = 1000;
 
 /// Bytes written before each timed call in `scrub` runs: larger than the L2
 /// cache of most current cores.
@@ -207,7 +216,13 @@ fn welch_t(x: &[f64], y: &[f64]) -> Option<f64> {
     };
     let (mx, vx, nx) = stats(x);
     let (my, vy, ny) = stats(y);
-    let t = (mx - my) / (vx / nx + vy / ny).sqrt();
+    let se = (vx / nx + vy / ny).sqrt();
+    if se == 0.0 {
+        // Two constant classes: separated if their values differ, else
+        // there is nothing to test.
+        return (mx != my).then_some(f64::INFINITY.copysign(mx - my));
+    }
+    let t = (mx - my) / se;
     t.is_finite().then_some(t)
 }
 
@@ -239,23 +254,41 @@ fn analyze(class0: &[f64], class1: &[f64]) -> (Vec<(f64, Option<f64>)>, Verdict)
     (rows, verdict)
 }
 
-/// Sets the DIT bit for this thread; `false` if the CPU lacks DIT.
+/// The whole output of a run that asks for DIT on a CPU without it.
+const NO_DIT: &str = "inconclusive: DIT requested but not available on this CPU";
+
+/// Sets the DIT bit of this thread to `on` and returns the value read back,
+/// or `None` if the CPU lacks DIT.
 #[cfg(target_arch = "aarch64")]
-#[allow(unsafe_code, reason = "one MSR instruction, the only way to set DIT")]
-fn enable_dit() -> bool {
+#[allow(
+    unsafe_code,
+    reason = "MSR and MRS of DIT, the only way to set and read it"
+)]
+fn set_dit(on: bool) -> Option<bool> {
+    use core::arch::asm;
     if !std::arch::is_aarch64_feature_detected!("dit") {
-        return false;
+        return None;
     }
-    // SAFETY: `msr DIT, #1` only changes this thread's timing mode; the CPU
-    // supports it (checked above). It is written as its encoding so that it
-    // assembles for targets whose baseline lacks DIT.
-    unsafe { core::arch::asm!(".inst 0xd503415f", options(nomem, nostack, preserves_flags)) };
-    true
+    let state: u64;
+    // SAFETY: `msr DIT, #1` and `msr DIT, #0` only change this thread's
+    // timing mode, and `mrs x0, DIT` only reads it into x0; the CPU supports
+    // them (checked above). They are written as their encodings so that
+    // they assemble for targets whose baseline lacks DIT.
+    unsafe {
+        if on {
+            asm!(".inst 0xd503415f", options(nomem, nostack, preserves_flags));
+        } else {
+            asm!(".inst 0xd503405f", options(nomem, nostack, preserves_flags));
+        }
+        asm!(".inst 0xd53b42a0", out("x0") state, options(nomem, nostack, preserves_flags));
+    }
+    // DIT is bit 24 of the value read.
+    Some((state >> 24) & 1 == 1)
 }
 
 #[cfg(not(target_arch = "aarch64"))]
-fn enable_dit() -> bool {
-    false
+fn set_dit(_on: bool) -> Option<bool> {
+    None
 }
 
 fn main() -> ExitCode {
@@ -275,10 +308,24 @@ fn main() -> ExitCode {
     let out_init: Vec<u64> = (0..w).map(|_| rng.next()).collect();
     let scrub = args.next().is_some_and(|s| s == "scrub");
     let dit = args.next().is_some_and(|s| s == "dit");
-    if dit && !enable_dit() {
-        println!("inconclusive: DIT requested but not available on this CPU");
-        return ExitCode::from(2);
-    }
+    let dit_state = match set_dit(dit) {
+        Some(state) if state == dit => {
+            if dit {
+                "on"
+            } else {
+                "off"
+            }
+        }
+        Some(state) => {
+            println!("inconclusive: DIT read back as {state} after setting it to {dit}");
+            return ExitCode::from(2);
+        }
+        None if dit => {
+            println!("{NO_DIT}");
+            return ExitCode::from(2);
+        }
+        None => "not available",
+    };
     let odd = op == Op::Invert;
     assert!(
         !(odd && mode == "sparse" && weight % 2 == 0),
@@ -314,38 +361,67 @@ fn main() -> ExitCode {
         op.run(&ring, &mut out, &a, &fixed, &mut scratch);
     }
 
-    let mut times: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
-    for _ in 0..samples {
-        let class = (rng.next() & 1) as usize;
-        // Both classes run the generator, so input preparation costs the same.
-        let fresh = if mode == "sparse" {
-            sparse(r, weight, &mut rng)
-        } else {
-            dense(r, odd, &mut rng)
-        };
-        // In the null control both classes use the fixed input.
-        let use_fixed = class == 0 || mode == "null";
-        x.copy_from_slice(if use_fixed { &fixed } else { &fresh });
-        out.copy_from_slice(&out_init);
-        if scrub {
-            for (i, byte) in evict.iter_mut().enumerate() {
-                *byte = byte.wrapping_add(i as u8);
+    // Classes come from their own generator, so that a class label says
+    // nothing about the random input drawn after it.
+    let mut class_rng = Rng(0x2545_f491_4f6c_dd1d);
+    // Timings are stored in sample order and split by class afterwards, so
+    // the measuring loop writes the same memory whatever the class.
+    let mut timings = Vec::with_capacity(samples);
+    let mut labels = Vec::with_capacity(samples);
+    // Inputs are prepared in batches before any of them is timed, as dudect
+    // does: every input of a batch, fixed or random, is written into its own
+    // slot of one table in the same way, so the classes reach the timed call
+    // through the same memory accesses.
+    let mut classes = vec![0usize; BATCH];
+    let mut table = vec![0u64; BATCH * w];
+    let mut done = 0;
+    while done < samples {
+        let batch = BATCH.min(samples - done);
+        for (class, slot) in classes
+            .iter_mut()
+            .zip(table.chunks_exact_mut(w))
+            .take(batch)
+        {
+            *class = (class_rng.next() & 1) as usize;
+            // Both classes run the generator, so preparation costs the same.
+            let fresh = if mode == "sparse" {
+                sparse(r, weight, &mut rng)
+            } else {
+                dense(r, odd, &mut rng)
+            };
+            // In the null control both classes use the fixed input.
+            let use_fixed = *class == 0 || mode == "null";
+            slot.copy_from_slice(if use_fixed { &fixed } else { &fresh });
+        }
+        for input in table.chunks_exact(w).take(batch) {
+            x.copy_from_slice(input);
+            out.copy_from_slice(&out_init);
+            if scrub {
+                for (i, byte) in evict.iter_mut().enumerate() {
+                    *byte = byte.wrapping_add(i as u8);
+                }
+                black_box(&evict);
             }
-            black_box(&evict);
+            let start = Instant::now();
+            if mode == "leak" {
+                op.run_leaky(&ring, &mut out, &a, &x, &mut scratch);
+            } else {
+                op.run(&ring, &mut out, &a, &x, &mut scratch);
+            }
+            let t = start.elapsed().as_nanos() as f64;
+            black_box(&out);
+            timings.push(t);
         }
-        let start = Instant::now();
-        if mode == "leak" {
-            op.run_leaky(&ring, &mut out, &a, &x, &mut scratch);
-        } else {
-            op.run(&ring, &mut out, &a, &x, &mut scratch);
-        }
-        let t = start.elapsed().as_nanos() as f64;
-        black_box(&out);
+        labels.extend_from_slice(&classes[..batch]);
+        done += batch;
+    }
+    let mut times: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
+    for (&class, &t) in labels.iter().zip(&timings) {
         times[class].push(t);
     }
 
     println!(
-        "r = {r}, op = {op_name}, mode = {mode}, scrub = {scrub}, dit = {dit}, samples = {samples} (class 0: {}, class 1: {})",
+        "r = {r}, op = {op_name}, mode = {mode}, scrub = {scrub}, dit = {dit_state}, samples = {samples} (class 0: {}, class 1: {})",
         times[0].len(),
         times[1].len()
     );
@@ -371,7 +447,7 @@ fn main() -> ExitCode {
         }
         Verdict::Inconclusive => {
             println!(
-                "inconclusive: no cut-off gave a usable t (each needs {MIN_PER_CLASS} samples per class and nonzero variance)"
+                "inconclusive: no cut-off gave a usable t (each needs {MIN_PER_CLASS} samples per class, and timings that are not all equal)"
             );
             ExitCode::from(2)
         }
@@ -397,6 +473,14 @@ mod tests {
         // Zero variance in both classes makes t undefined, not zero.
         let x = vec![5.0; MIN_PER_CLASS];
         assert_eq!(analyze(&x, &x).1, Verdict::Inconclusive);
+    }
+
+    #[test]
+    fn distinct_constant_timings_are_flagged() {
+        // Zero variance but different values is a complete separation.
+        let x = vec![5.0; MIN_PER_CLASS];
+        let y = vec![6.0; MIN_PER_CLASS];
+        assert_eq!(analyze(&x, &y).1, Verdict::LeakSuspected);
     }
 
     #[test]

@@ -190,14 +190,17 @@ jobs:
           RUSTFLAGS: ""
       - run: ct/check-checkct.sh
 
-  # dudect-style timing on Apple silicon, DIT off and on. Shared runners are
-  # noisy, so this job reports and does not fail the build: trust a run only
-  # if the null control passes and the leak control is flagged. mul_acc and
+  # dudect-style timing on Apple silicon, DIT off and on. Every
+  # run counts: each leak control must be flagged and every other run must
+  # pass, and an error or an inconclusive run fails the job. The harness sets
+  # DIT explicitly, off for the first pass and on for the second; a run that
+  # asks for DIT on a CPU without it (exit status 2 and exactly the harness's
+  # message) is skipped. Shared runners are noisy, so a
+  # failure here may need a rerun before it is read as a leak. mul_acc and
   # invert take fewer samples than mul to keep the job short; square and
   # square_n are fast enough for the full count.
   timing-aarch64:
     runs-on: macos-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -207,15 +210,29 @@ jobs:
       - name: Timing
         run: |
           sysctl -n machdep.cpu.brand_string
+          failed=0
+          # run <expected exit status> <ct_timing arguments>
           run() {
-            target/release/examples/ct_timing "$@" | grep -E 'mode|max|inconclusive' || true
+            local expected=$1 out status
+            shift
+            out=$(target/release/examples/ct_timing "$@" 2>&1) && status=0 || status=$?
+            grep -E 'mode|max|inconclusive' <<<"$out" || true
+            if [ "$status" -eq 2 ] && [ "$out" = "inconclusive: DIT requested but not available on this CPU" ]; then
+              echo "skipped: no DIT on this CPU"
+            elif [ "$status" -ne "$expected" ]; then
+              echo "FAIL: exit status $status, expected $expected: ct_timing $*"
+              failed=1
+            fi
           }
           for dit in "" dit; do
             for mode in leak null zero dense sparse; do
-              run 17669 60000 "$mode" 66 - $dit
-              run 17669 6000 "mul_acc:$mode" 66 - $dit
-              run 17669 60000 "square:$mode" 66 - $dit
-              run 17669 60000 "square_n:$mode" 66 - $dit
-              run 12323 2500 "invert:$mode" 71 - $dit
+              expected=0
+              [ "$mode" = leak ] && expected=1
+              run "$expected" 17669 60000 "$mode" 66 - $dit
+              run "$expected" 17669 6000 "mul_acc:$mode" 66 - $dit
+              run "$expected" 17669 60000 "square:$mode" 66 - $dit
+              run "$expected" 17669 60000 "square_n:$mode" 66 - $dit
+              run "$expected" 12323 2500 "invert:$mode" 71 - $dit
             done
           done
+          exit "$failed"
