@@ -4,14 +4,15 @@
 //! are public, so the sequence of operations is the same for all operand
 //! values.
 
-use crate::clmul::clmul;
+use core::hint::black_box;
+use zeroize::Zeroize;
 
-/// Operand length, in words, at or below which schoolbook multiplication is
-/// used. Each word product costs 64 masked shifts, so saving one by a
-/// Karatsuba split outweighs the extra additions even at one word: on x86-64
-/// (Rust 1.100.1, release), 1 was 26 to 41% faster than 8 at the HQC ring
-/// lengths, and faster than every other value from 2 to 16.
-const BASE_WORDS: usize = 1;
+/// Operand length, in words, at or below which the masked schoolbook base
+/// case is used. On x86-64 (Rust 1.100.1, release), 8 to 16 were within
+/// measurement noise of each other at the HQC ring lengths and 30 to 60%
+/// faster than 1; 8 keeps the base case's stack buffers under 1 KiB.
+const BASE_WORDS: usize = 8;
+const _: () = assert!(BASE_WORDS >= 1 && BASE_WORDS <= 8);
 
 /// Scratch words [`mul`] needs for `n`-word operands, or `None` on overflow.
 ///
@@ -85,17 +86,69 @@ pub(crate) fn mul(out: &mut [u64], a: &[u64], b: &[u64], scratch: &mut [u64]) {
     xor_into(&mut out[l..l + len], &t[..len]);
 }
 
-/// Writes `a * b` into `out` by the schoolbook method. `a` and `b` have equal
-/// length and `out` has length `2 * a.len()`.
+/// Writes `a * b` into `out` for operands of `n <= BASE_WORDS` words,
+/// dispatching on the public length `n` so that each size gets fixed-size,
+/// unrolled code.
 fn schoolbook(out: &mut [u64], a: &[u64], b: &[u64]) {
-    out.fill(0);
-    for (i, &ai) in a.iter().enumerate() {
-        for (j, &bj) in b.iter().enumerate() {
-            let (lo, hi) = clmul(ai, bj);
-            out[i + j] ^= lo;
-            out[i + j + 1] ^= hi;
+    match a.len() {
+        1 => schoolbook_n::<1>(out, a, b),
+        2 => schoolbook_n::<2>(out, a, b),
+        3 => schoolbook_n::<3>(out, a, b),
+        4 => schoolbook_n::<4>(out, a, b),
+        5 => schoolbook_n::<5>(out, a, b),
+        6 => schoolbook_n::<6>(out, a, b),
+        7 => schoolbook_n::<7>(out, a, b),
+        8 => schoolbook_n::<8>(out, a, b),
+        _ => unreachable!("schoolbook: operands longer than BASE_WORDS"),
+    }
+}
+
+/// Writes `a * b` into `out` by masked shift-and-add, for operands of
+/// exactly `N` words.
+///
+/// For each word `a_i` and bit `k`, the shifted copy `x^k b` (`N + 1` words,
+/// word `j` being `(b_j << k) | (b_{j-1} >> (64 - k))`) is added at word `i`
+/// of the product under a mask made from bit `k` of `a_i`. The 64 masks of a
+/// word are built first, so each is made once and used for a whole row, and
+/// the row loop carries no dependency, so the compiler can unroll and
+/// vectorize it.
+///
+/// Each mask passes through [`black_box`], so the optimizer cannot see that
+/// it is all zeros or all ones and turn the masked XOR back into a branch or
+/// a conditional select. The masked words are not barriered: once the mask is
+/// opaque there is nothing left to specialize on, and a barrier per word
+/// would block vectorization. `black_box` is best effort, which is why the
+/// compiled code is still checked (see the crate documentation).
+fn schoolbook_n<const N: usize>(out: &mut [u64], a: &[u64], b: &[u64]) {
+    debug_assert!(N <= BASE_WORDS && a.len() == N && b.len() == N && out.len() == 2 * N);
+    // bz[j + 1] = b[j], with a zero word below b and at least one above.
+    let mut bz = [0u64; BASE_WORDS + 2];
+    bz[1..=N].copy_from_slice(b);
+    let mut acc = [0u64; 2 * BASE_WORDS];
+    let mut masks = [0u64; 64];
+    for i in 0..N {
+        let x = a[i];
+        for (k, m) in masks.iter_mut().enumerate() {
+            *m = black_box(0u64.wrapping_sub((x >> k) & 1));
+        }
+        for (k, &m) in masks.iter().enumerate() {
+            // (bz[j] >> 1) >> (63 - k) is bz[j] >> (64 - k) without the
+            // undefined shift by 64 when k == 0.
+            #[allow(
+                clippy::range_plus_one,
+                reason = "an inclusive range kept the compiler from unrolling this loop"
+            )]
+            for j in 0..N + 1 {
+                acc[i + j] ^= ((bz[j + 1] << k) | ((bz[j] >> 1) >> (63 - k))) & m;
+            }
         }
     }
+    out.copy_from_slice(&acc[..2 * N]);
+    // The masks and copies are derived from the operands, which may be
+    // secret.
+    masks.zeroize();
+    bz.zeroize();
+    acc.zeroize();
 }
 
 /// `dst[k] ^= src[k]` over the shorter of the two lengths.
@@ -108,7 +161,7 @@ fn xor_into(dst: &mut [u64], src: &[u64]) {
 #[cfg(test)]
 mod tests {
     extern crate alloc;
-    use super::{mul, schoolbook, scratch_words};
+    use super::{BASE_WORDS, mul, schoolbook, scratch_words};
     use alloc::{vec, vec::Vec};
 
     fn next(state: &mut u64) -> u64 {
@@ -121,30 +174,109 @@ mod tests {
         x.wrapping_mul(0x2545_f491_4f6c_dd1d)
     }
 
+    /// Bit-by-bit product with ordinary branches, for testing only.
+    #[allow(
+        clippy::integer_division_remainder_used,
+        reason = "bit indices in a test oracle are public"
+    )]
+    fn reference(a: &[u64], b: &[u64]) -> Vec<u64> {
+        let mut out = vec![0u64; a.len() + b.len()];
+        for i in 0..64 * a.len() {
+            if (a[i / 64] >> (i % 64)) & 1 == 1 {
+                for j in 0..64 * b.len() {
+                    let bit = (b[j / 64] >> (j % 64)) & 1;
+                    out[(i + j) / 64] ^= bit << ((i + j) % 64);
+                }
+            }
+        }
+        out
+    }
+
+    fn edge_words(state: &mut u64) -> Vec<u64> {
+        let mut words = vec![0, 1, 1 << 63, u64::MAX, 0x8000_0000_0000_0001];
+        words.extend((0..3).map(|_| next(state)));
+        words
+    }
+
     #[test]
-    fn karatsuba_matches_schoolbook() {
+    fn schoolbook_matches_reference() {
+        let mut state = 0x0123_4567_89ab_cdef;
+        let edges = edge_words(&mut state);
+        for n in 1..=BASE_WORDS {
+            // Every edge word in every position, against random words.
+            for &e in &edges {
+                for pos in 0..n {
+                    let mut a: Vec<u64> = (0..n).map(|_| next(&mut state)).collect();
+                    let mut b: Vec<u64> = (0..n).map(|_| next(&mut state)).collect();
+                    a[pos] = e;
+                    b[n - 1 - pos] = e;
+                    let mut got = vec![u64::MAX; 2 * n];
+                    schoolbook(&mut got, &a, &b);
+                    assert_eq!(got, reference(&a, &b), "n = {n}");
+                }
+            }
+            let ones = vec![u64::MAX; n];
+            let mut got = vec![0; 2 * n];
+            schoolbook(&mut got, &ones, &ones);
+            assert_eq!(got, reference(&ones, &ones), "all ones, n = {n}");
+        }
+    }
+
+    #[test]
+    fn one_word_products_match_reference() {
+        let words = [
+            0,
+            1,
+            2,
+            3,
+            1 << 63,
+            u64::MAX,
+            0x8000_0000_0000_0001,
+            0xdead_beef_cafe_f00d,
+        ];
+        for &a in &words {
+            for &b in &words {
+                let mut got = [u64::MAX; 2];
+                schoolbook(&mut got, &[a], &[b]);
+                assert_eq!(got.to_vec(), reference(&[a], &[b]), "a={a:#x} b={b:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn top_bits_carry_into_high_word() {
+        let mut got = [0u64; 2];
+        // x^63 * x^63 = x^126, which is bit 62 of the high word.
+        schoolbook(&mut got, &[1 << 63], &[1 << 63]);
+        assert_eq!(got, [0, 1 << 62]);
+        // (x + 1)^2 = x^2 + 1 over GF(2).
+        schoolbook(&mut got, &[3], &[3]);
+        assert_eq!(got, [5, 0]);
+    }
+
+    #[test]
+    fn karatsuba_matches_reference() {
         let mut state = 0x9e37_79b9_7f4a_7c15;
         // Base-case boundary, odd splits, and the HQC word counts.
         let sizes = [1, 2, 7, 8, 9, 15, 16, 17, 33, 100, 277, 561, 901];
         for &n in &sizes {
             let a: Vec<u64> = (0..n).map(|_| next(&mut state)).collect();
             let b: Vec<u64> = (0..n).map(|_| next(&mut state)).collect();
-            let mut expected = vec![0u64; 2 * n];
-            schoolbook(&mut expected, &a, &b);
             // Dirty output and scratch: mul must not depend on prior contents.
             let mut got = vec![u64::MAX; 2 * n];
             let mut scratch = vec![0x5555_5555_5555_5555u64; scratch_words(n).unwrap()];
             mul(&mut got, &a, &b, &mut scratch);
-            assert_eq!(got, expected, "n = {n}");
+            assert_eq!(got, reference(&a, &b), "n = {n}");
         }
     }
 
     #[test]
     fn scratch_words_counts_levels() {
-        assert_eq!(scratch_words(1), Some(0));
-        assert_eq!(scratch_words(2), Some(4));
-        // 5 -> 3 -> 2 -> 1.
-        assert_eq!(scratch_words(5), Some(4 * 3 + 4 * 2 + 4));
+        assert_eq!(scratch_words(BASE_WORDS), Some(0));
+        // 9 -> 5.
+        assert_eq!(scratch_words(9), Some(4 * 5));
+        // 33 -> 17 -> 9 -> 5.
+        assert_eq!(scratch_words(33), Some(4 * 17 + 4 * 9 + 4 * 5));
         assert_eq!(scratch_words(usize::MAX), None);
     }
 }
