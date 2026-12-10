@@ -66,11 +66,18 @@ jobs:
 
   # No branch or memory address that depends on an operand.
   memcheck:
-    runs-on: ubuntu-latest
+    name: memcheck (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        target: [x86_64-unknown-linux-gnu, i686-unknown-linux-gnu]
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+          # Valgrind 3.26 (Ubuntu 26.04) stops with SIGILL in its own 32-bit
+          # calloc replacement before the harness runs; 24.04 ships 3.22.
+          - target: i686-unknown-linux-gnu
+            os: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Valgrind needs the C library's symbols for the target's word size.
