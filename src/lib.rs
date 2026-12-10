@@ -107,15 +107,21 @@
 //! - **Timing, dudect-style** (`examples/ct_timing.rs`), of [`Ring::mul`],
 //!   `r = 17669`, 60,000
 //!   samples per run. The harness has two controls: `leak` (a multiply that
-//!   skips zero words, which must be flagged) and `null` (the same input in
-//!   both classes, which must not be).
+//!   skips an all-zero operand, which must be flagged) and `null` (the same
+//!   input in both classes, which must not be).
 //!   - x86-64 (Intel Core Ultra 5 238V): `leak` max |t| 41,046 (flagged),
 //!     `null` 1.11; fixed all-zero, dense and sparse `b` against random `b`
 //!     gave 1.44, 2.23 and 1.22, and all-zero with the caches evicted before
 //!     each call 1.23. No leak detected.
-//!   - AArch64: the `timing-aarch64` CI job runs every mode on a GitHub
-//!     macOS runner, with DIT off and on. Results from a shared virtual
-//!     machine are weak evidence either way. An earlier version of this
+//!   - The same modes and controls, on the same CPU, for [`Ring::mul_acc`]
+//!     (60,000 samples), [`Ring::square`] and [`Ring::square_n`] (200,000)
+//!     at `r = 17669`, and [`Ring::invert`] (10,000) at `r = 12323` with
+//!     odd-weight inputs: every `leak` control was flagged, and no other run
+//!     reached |t| 4.5 (largest 4.18, for `square` with all-zero input,
+//!     then 1.38 and 1.98 on reruns).
+//!   - AArch64: the `timing-aarch64` CI job runs every operation and mode
+//!     on a GitHub macOS runner, with DIT off and on. Results from a shared
+//!     virtual machine are weak evidence either way. An earlier version of this
 //!     crate, with a different base case, showed all-zero `b` against random
 //!     `b` at |t| 7.35 and 8.05 on one Apple CPU with DIT off, before the
 //!     mask barrier and the controls were added; the same version on the CI
