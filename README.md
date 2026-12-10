@@ -6,8 +6,8 @@
 ![Status][status-image]
 ![Apache2/MIT licensed][license-image]
 
-Allocation-free arithmetic in GF(2)[x]/(x^r - 1), the ring behind
-quasi-cyclic code-based cryptography such as HQC and BIKE.
+Constant-time, allocation-free arithmetic in GF(2)[x]/(x^r - 1), the ring
+behind quasi-cyclic code-based cryptography such as HQC and BIKE.
 
 ## About
 
