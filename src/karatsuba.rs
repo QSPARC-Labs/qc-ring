@@ -7,11 +7,18 @@
 use core::hint::black_box;
 use zeroize::Zeroize;
 
-/// Operand length, in words, at or below which the masked schoolbook base
-/// case is used. On x86-64 (Rust 1.100.1, release), 8 to 16 were within
-/// measurement noise of each other at the HQC ring lengths and 30 to 60%
-/// faster than 1; 8 keeps the base case's stack buffers under 1 KiB.
+/// Operand length, in 64-bit words, at or below which the schoolbook base
+/// case is used. Rust 1.100.1, release, at the HQC and BIKE ring lengths:
+///
+/// - 64-bit targets: on x86-64, 8 to 16 were within measurement noise of
+///   each other and 30 to 60% faster than 1; 8 keeps the stack buffers of
+///   the base case under 1 KiB.
+/// - 32-bit targets: under QEMU, 3 retired the fewest instructions of 1 to 4
+///   on both RV32I and Cortex-M3.
+#[cfg(target_pointer_width = "64")]
 const BASE_WORDS: usize = 8;
+#[cfg(not(target_pointer_width = "64"))]
+const BASE_WORDS: usize = 3;
 const _: () = assert!(BASE_WORDS >= 1 && BASE_WORDS <= 8);
 
 /// Scratch words [`mul`] needs for `n`-word operands, or `None` on overflow.
@@ -104,7 +111,7 @@ fn schoolbook(out: &mut [u64], a: &[u64], b: &[u64]) {
 }
 
 /// Writes `a * b` into `out` by masked shift-and-add, for operands of
-/// exactly `N` words.
+/// exactly `N` words: the base case of 64-bit targets.
 ///
 /// For each word `a_i` and bit `k`, the shifted copy `x^k b` (`N + 1` words,
 /// word `j` being `(b_j << k) | (b_{j-1} >> (64 - k))`) is added at word `i`
@@ -119,6 +126,7 @@ fn schoolbook(out: &mut [u64], a: &[u64], b: &[u64]) {
 /// opaque there is nothing left to specialize on, and a barrier per word
 /// would block vectorization. `black_box` is best effort, which is why the
 /// compiled code is still checked (see the crate documentation).
+#[cfg(target_pointer_width = "64")]
 fn schoolbook_n<const N: usize>(out: &mut [u64], a: &[u64], b: &[u64]) {
     debug_assert!(N <= BASE_WORDS && a.len() == N && b.len() == N && out.len() == 2 * N);
     // bz[j + 1] = b[j], with a zero word below b and at least one above.
@@ -148,6 +156,63 @@ fn schoolbook_n<const N: usize>(out: &mut [u64], a: &[u64], b: &[u64]) {
     // secret.
     masks.zeroize();
     bz.zeroize();
+    acc.zeroize();
+}
+
+/// Writes `a * b` into `out` by the comb method on 32-bit words, for
+/// operands of exactly `N` 64-bit words: the base case of 32-bit targets,
+/// where every 64-bit shift costs several instructions.
+///
+/// With `a` and `b` split into `n = 2N` words of 32 bits, the product is
+/// `sum_k x^k sum_i a_{i,k} x^(32 i) b`, where `a_{i,k}` is bit `k` of word
+/// `i` of `a`. Horner's rule over `k`, from 31 down to 0, adds `b` at word
+/// `i` under a mask made from `a_{i,k}` for every `i`, then shifts the
+/// accumulator left by one bit. Unlike shift-and-add, `b` is never shifted:
+/// each masked addition is one AND and one XOR per word, and the only shifts
+/// are the 31 one-bit shifts of the accumulator.
+///
+/// Each mask passes through [`black_box`], as in the 64-bit base case.
+#[cfg(not(target_pointer_width = "64"))]
+#[allow(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "truncation splits a 64-bit word into its two halves"
+)]
+fn schoolbook_n<const N: usize>(out: &mut [u64], a: &[u64], b: &[u64]) {
+    debug_assert!(N <= BASE_WORDS && a.len() == N && b.len() == N && out.len() == 2 * N);
+    let mut a32 = [0u32; 2 * BASE_WORDS];
+    let mut b32 = [0u32; 2 * BASE_WORDS];
+    let mut acc = [0u32; 4 * BASE_WORDS];
+    for i in 0..N {
+        a32[2 * i] = a[i] as u32;
+        a32[2 * i + 1] = (a[i] >> 32) as u32;
+        b32[2 * i] = b[i] as u32;
+        b32[2 * i + 1] = (b[i] >> 32) as u32;
+    }
+    let n = 2 * N;
+    for k in (0..32).rev() {
+        for i in 0..n {
+            let mask = black_box(0u32.wrapping_sub((a32[i] >> k) & 1));
+            for j in 0..n {
+                acc[i + j] ^= b32[j] & mask;
+            }
+        }
+        if k > 0 {
+            // The product has fewer than 64 n bits, so nothing is shifted
+            // out of the top word.
+            for t in (1..2 * n).rev() {
+                acc[t] = (acc[t] << 1) | (acc[t - 1] >> 31);
+            }
+            acc[0] <<= 1;
+        }
+    }
+    for i in 0..2 * N {
+        out[i] = u64::from(acc[2 * i]) | (u64::from(acc[2 * i + 1]) << 32);
+    }
+    // The halves and the partial products are derived from the operands,
+    // which may be secret.
+    a32.zeroize();
+    b32.zeroize();
     acc.zeroize();
 }
 
@@ -273,10 +338,13 @@ mod tests {
     #[test]
     fn scratch_words_counts_levels() {
         assert_eq!(scratch_words(BASE_WORDS), Some(0));
-        // 9 -> 5.
-        assert_eq!(scratch_words(9), Some(4 * 5));
-        // 33 -> 17 -> 9 -> 5.
-        assert_eq!(scratch_words(33), Some(4 * 17 + 4 * 9 + 4 * 5));
+        if BASE_WORDS == 8 {
+            // 33 -> 17 -> 9 -> 5.
+            assert_eq!(scratch_words(33), Some(4 * (17 + 9 + 5)));
+        } else {
+            // 33 -> 17 -> 9 -> 5 -> 3.
+            assert_eq!(scratch_words(33), Some(4 * (17 + 9 + 5 + 3)));
+        }
         assert_eq!(scratch_words(usize::MAX), None);
     }
 }

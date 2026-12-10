@@ -35,6 +35,31 @@
 //! # Ok::<(), qc_ring::Error>(())
 //! ```
 //!
+//! # Algorithm
+//!
+//! The full product comes from recursive Karatsuba on 64-bit words, then
+//! one fold reduces it modulo `x^r - 1`. The base case depends on the
+//! target's word size:
+//!
+//! - 64-bit targets: masked shift-and-add on up to 8 words, written so the
+//!   compiler can vectorize it.
+//! - 32-bit targets: the comb method on 32-bit words, up to 3 64-bit words,
+//!   so that no 64-bit shift has to be emulated.
+//!
+//! Instructions per call under QEMU (Rust 1.100.1, release):
+//!
+//! | `r` | RV32I | Cortex-M3 |
+//! |---|---|---|
+//! | 12323 | 3.97 M | 4.92 M |
+//! | 17669 | 8.11 M | 9.90 M |
+//! | 24659 | 11.9 M | 14.7 M |
+//! | 35851 | 24.7 M | 30.3 M |
+//! | 40973 | 29.0 M | 35.8 M |
+//! | 57637 | 49.8 M | 59.9 M |
+//!
+//! These are instruction counts, not cycles: QEMU does not model the
+//! pipeline or memory of a real core.
+//!
 //! # Constant time
 //!
 //! The sequence of operations is designed to depend only on `r`, never on
@@ -50,16 +75,19 @@
 //!   instruction and calls no multiply, divide or shift helper. A planted
 //!   multiply and divide were caught on Cortex-M3 and RV32I.
 //! - **Valgrind Memcheck** (`ct/check-memcheck.sh`), on
-//!   `x86_64-unknown-linux-gnu` and `i686-unknown-linux-gnu`: with both
+//!   `x86_64-unknown-linux-gnu` and `i686-unknown-linux-gnu` (which runs
+//!   the 32-bit base case): with both
 //!   operands marked secret, no branch, conditional move or memory address
 //!   depends on them, for `r` from 1 to 17669 with dense, all-zero and
 //!   sparse operands. A planted early exit on a zero word was reported on
 //!   both targets.
-//! - **Assembly** of the base case on `thumbv7m-none-eabi`: masks are
-//!   built without branches (`rsbs`/`sbc`), and every conditional branch
-//!   or `it` block tests a loop bound, the operand length, or a shift amount
-//!   against 32 (the lowering of a 64-bit shift by a loop counter). Another
-//!   compiler version may differ. To repeat the check, run
+//! - **Bare metal under QEMU** (`ct/check-qemu.sh`), on
+//!   `riscv32i-unknown-none-elf` and `thumbv7m-none-eabi`: the product is
+//!   checked on the target, and instructions per call are reported.
+//! - **Assembly, by hand,** on `thumbv7m-none-eabi`: masks are built
+//!   without branches, and the conditional branches seen test lengths, loop
+//!   counters or bounds. This was a pattern review of the compiler output,
+//!   not a proof. Another compiler version may differ. To repeat it, run
 //!   `cargo rustc --release --lib --target <target> -- --emit asm`.
 //! - **Timing, dudect-style** (`examples/ct_timing.rs`), `r = 17669`, 60,000
 //!   samples per run. The harness has two controls: `leak` (a multiply that

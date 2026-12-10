@@ -1,0 +1,19 @@
+[package]
+name = "qc-ring-qemu"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Bare-metal harness: runs Ring::mul under QEMU and reports instructions, stack and code size"
+
+[dependencies]
+qc-ring = { path = "../.." }
+
+# Not part of the qc-ring workspace.
+[workspace]
+
+[profile.release]
+panic = "abort"
+debug = "line-tables-only"
+
+[profile.dev]
+panic = "abort"
