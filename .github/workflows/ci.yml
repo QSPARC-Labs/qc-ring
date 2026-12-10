@@ -110,7 +110,9 @@ jobs:
 
   # dudect-style timing on Apple silicon, DIT off and on. Shared runners are
   # noisy, so this job reports and does not fail the build: trust a run only
-  # if the null control passes and the leak control is flagged.
+  # if the null control passes and the leak control is flagged. mul_acc and
+  # invert take fewer samples than mul to keep the job short; square and
+  # square_n are fast enough for the full count.
   timing-aarch64:
     runs-on: macos-latest
     continue-on-error: true
@@ -121,9 +123,15 @@ jobs:
       - name: Timing
         run: |
           sysctl -n machdep.cpu.brand_string
+          run() {
+            target/release/examples/ct_timing "$@" | grep -E 'mode|max|inconclusive' || true
+          }
           for dit in "" dit; do
             for mode in leak null zero dense sparse; do
-              target/release/examples/ct_timing 17669 60000 "$mode" 66 - $dit \
-                | grep -E 'mode|max|inconclusive' || true
+              run 17669 60000 "$mode" 66 - $dit
+              run 17669 6000 "mul_acc:$mode" 66 - $dit
+              run 17669 60000 "square:$mode" 66 - $dit
+              run 17669 60000 "square_n:$mode" 66 - $dit
+              run 12323 2500 "invert:$mode" 71 - $dit
             done
           done
