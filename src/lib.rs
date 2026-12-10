@@ -35,6 +35,31 @@
 //! # Ok::<(), qc_ring::Error>(())
 //! ```
 //!
+//! # Algorithm
+//!
+//! The full product comes from recursive Karatsuba on 64-bit words, then
+//! one fold reduces it modulo `x^r - 1`. The base case depends on the
+//! target's word size:
+//!
+//! - 64-bit targets: masked shift-and-add on up to 8 words, written so the
+//!   compiler can vectorize it.
+//! - 32-bit targets: the comb method on 32-bit words, up to 3 64-bit words,
+//!   so that no 64-bit shift has to be emulated.
+//!
+//! Instructions per call under QEMU (Rust 1.100.1, release):
+//!
+//! | `r` | RV32I | Cortex-M3 |
+//! |---|---|---|
+//! | 12323 | 3.97 M | 4.92 M |
+//! | 17669 | 8.11 M | 9.90 M |
+//! | 24659 | 11.9 M | 14.7 M |
+//! | 35851 | 24.7 M | 30.3 M |
+//! | 40973 | 29.0 M | 35.8 M |
+//! | 57637 | 49.8 M | 59.9 M |
+//!
+//! These are instruction counts, not cycles: QEMU does not model the
+//! pipeline or memory of a real core.
+//!
 //! # Constant time
 //!
 //! The sequence of operations is designed to depend only on `r`, never on
@@ -50,37 +75,44 @@
 //!   instruction and calls no multiply, divide or shift helper. A planted
 //!   multiply and divide were caught on Cortex-M3 and RV32I.
 //! - **Valgrind Memcheck** (`ct/check-memcheck.sh`), on
-//!   `x86_64-unknown-linux-gnu` and `i686-unknown-linux-gnu`: with both
+//!   `x86_64-unknown-linux-gnu` and `i686-unknown-linux-gnu` (which runs
+//!   the 32-bit base case): with both
 //!   operands marked secret, no branch, conditional move or memory address
 //!   depends on them, for `r` from 1 to 17669 with dense, all-zero and
 //!   sparse operands. A planted early exit on a zero word was reported on
 //!   both targets.
-//! - **Assembly, by hand,** on `aarch64-apple-darwin`,
-//!   `x86_64-unknown-linux-gnu` and `thumbv7em-none-eabi`: masks are built
-//!   without branches (`bt`/`sbb`, `negs`/`ngc`, `rsbs`/`sbcs`), and every
-//!   conditional branch or select tests a public loop counter. Another
-//!   compiler version may differ. To repeat the check, run
+//! - **Bare metal under QEMU** (`ct/check-qemu.sh`), on
+//!   `riscv32i-unknown-none-elf` and `thumbv7m-none-eabi`: the product is
+//!   checked on the target, and instructions per call are reported.
+//! - **Assembly, by hand,** on `thumbv7m-none-eabi`: masks are built
+//!   without branches, and the conditional branches seen test lengths, loop
+//!   counters or bounds. This was a pattern review of the compiler output,
+//!   not a proof. Another compiler version may differ. To repeat it, run
 //!   `cargo rustc --release --lib --target <target> -- --emit asm`.
 //! - **Timing, dudect-style** (`examples/ct_timing.rs`), `r = 17669`, 60,000
 //!   samples per run. The harness has two controls: `leak` (a multiply that
 //!   skips zero words, which must be flagged) and `null` (the same input in
 //!   both classes, which must not be).
-//!   - x86-64 (Intel Core Ultra 5 238V): `leak` max |t| 32,147 (flagged),
-//!     `null` 1.66; fixed all-zero, dense and sparse `b` against random `b`
-//!     gave 0.82, 1.51 and 1.92, and all-zero with the caches evicted before
-//!     each call 1.06. No leak detected.
-//!   - AArch64 (one Apple CPU, DIT off, before the barrier and the controls
-//!     were added): fixed dense and sparse `b` gave at most 1.30 and 1.21,
-//!     but all-zero `b` against random `b` gave 7.35 and 8.05, above the 4.5
-//!     threshold. The cause is unresolved. One candidate is the CPU's
-//!     data-memory-dependent prefetcher, which reacts to operand words that
-//!     look like pointers (random words can, zero words cannot) and which
-//!     DIT turns off on recent Apple CPUs. This has not been rerun with DIT
-//!     on or with the controls.
+//!   - x86-64 (Intel Core Ultra 5 238V): `leak` max |t| 41,046 (flagged),
+//!     `null` 1.11; fixed all-zero, dense and sparse `b` against random `b`
+//!     gave 1.44, 2.23 and 1.22, and all-zero with the caches evicted before
+//!     each call 1.23. No leak detected.
+//!   - AArch64: the `timing-aarch64` CI job runs every mode on a GitHub
+//!     macOS runner, with DIT off and on. Results from a shared virtual
+//!     machine are weak evidence either way. An earlier version of this
+//!     crate, with a different base case, showed all-zero `b` against random
+//!     `b` at |t| 7.35 and 8.05 on one Apple CPU with DIT off, before the
+//!     mask barrier and the controls were added; the same version on the CI
+//!     runner showed no leak with DIT off or on. The cause of the first
+//!     result is unresolved. One candidate is the CPU's data-memory-dependent
+//!     prefetcher, which reacts to operand words that look like pointers
+//!     (random words can, zero words cannot) and which DIT turns off on
+//!     recent Apple CPUs.
 //!
 //! The secrets of HQC and BIKE are sparse, so most of their words are zero.
-//! Until the AArch64 result is explained, do not rely on this crate to hide
-//! secret operands from a timing adversary on that platform.
+//! On AArch64, set DIT before multiplying secret operands where the CPU
+//! supports it, and do not rely on this crate alone until it has been
+//! measured on the deployed CPU.
 //!
 //! # Status
 //!
@@ -89,7 +121,6 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-mod clmul;
 mod karatsuba;
 
 use core::fmt;
@@ -253,9 +284,11 @@ impl Ring {
     ///
     /// During the call, the first [`Ring::scratch_words`] words of `scratch`
     /// hold operand-derived intermediates; on `Ok` they are all zero again.
-    /// Words past that prefix are not touched. Wiping `a`, `b` and `out` is
-    /// up to the caller, and copies the compiler keeps in registers or on
-    /// the stack are not covered.
+    /// Words past that prefix are not touched. The base case also uses about
+    /// 720 bytes of stack for operand-derived words, which it zeroes before
+    /// returning. Wiping `a`, `b` and `out` is up to the caller, and copies
+    /// the compiler keeps in registers or spills to the stack are not
+    /// covered.
     ///
     /// # Errors
     ///

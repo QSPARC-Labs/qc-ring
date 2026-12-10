@@ -40,9 +40,10 @@ This crate has not been independently audited. **USE AT YOUR OWN RISK!**
 It is designed to run in time independent of operand values, with no
 multiply or divide instructions. Valgrind Memcheck finds no operand-dependent
 branch or memory access on x86-64 and i686, and timing tests on x86-64
-detect no leak. On one AArch64 CPU, an all-zero operand timed differently
-from a random one, with the cause unresolved. See the crate documentation for
-what has and has not been checked before using it on secret data.
+detect no leak. An earlier version timed an all-zero operand differently
+from a random one on one AArch64 CPU, with the cause unresolved. See the
+crate documentation for what has and has not been checked before using it
+on secret data.
 
 ## Minimum Supported Rust Version
 

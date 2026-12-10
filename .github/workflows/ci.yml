@@ -64,6 +64,25 @@ jobs:
       - run: rustup target add thumbv7m-none-eabi riscv32i-unknown-none-elf riscv32imc-unknown-none-elf thumbv7em-none-eabi
       - run: ct/check-instructions.sh
 
+  # Bare metal under QEMU: checks the product on the target, then reports
+  # instructions, stack and code size per ring length.
+  # Ubuntu 24.04 ships qemu-system-riscv32 in qemu-system-misc; 26.04 moved
+  # it to its own package.
+  qemu:
+    name: qemu (${{ matrix.target }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [riscv32i-unknown-none-elf, thumbv7m-none-eabi]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: sudo apt-get update && sudo apt-get install -y qemu-system-misc qemu-system-arm
+      - run: rustup toolchain install
+      - run: rustup component add llvm-tools
+      - run: rustup target add ${{ matrix.target }}
+      - run: ct/check-qemu.sh ${{ matrix.target }}
+
   # No branch or memory address that depends on an operand.
   memcheck:
     name: memcheck (${{ matrix.target }})
