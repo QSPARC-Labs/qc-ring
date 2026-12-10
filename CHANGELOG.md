@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
+### Added
+- HQC and BIKE examples in the crate docs.
+
 ### Security
 - The timing harness stages inputs the same way for both classes and sets
   DIT explicitly on AArch64. The CI timing check fails when a leak control

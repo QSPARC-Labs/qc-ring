@@ -37,6 +37,9 @@ RING.mul(&mut out, &[0, 1], &[2, 0], &mut scratch).expect("lengths match");
 assert_eq!(out, [1, 0]);
 ```
 
+The [crate documentation][docs-link] shows HQC encryption and BIKE key
+generation.
+
 ## ⚠️ Security Warning
 
 This crate has not been independently audited. **USE AT YOUR OWN RISK!**

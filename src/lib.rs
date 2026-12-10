@@ -47,6 +47,84 @@
 //! # Ok::<(), qc_ring::Error>(())
 //! ```
 //!
+//! # HQC
+//!
+//! HQC-1 works in the ring with `r = 17669`. A public key holds a seed,
+//! from which `h` is expanded, and `s = x + h y`. Encryption computes
+//! `u = r1 + h r2` and `v`, the encoded message plus `s r2 + e`, truncated.
+//! [`Ring::mul_acc`] adds a product into a buffer that already holds the
+//! other terms, so each product is one call. Expanding `h`, sampling the
+//! sparse vectors, encoding the message and truncating `v` are up to the
+//! scheme.
+//!
+//! ```
+//! use qc_ring::Ring;
+//!
+//! const HQC1: Ring = match Ring::new(17669) {
+//!     Ok(ring) => ring,
+//!     Err(_) => panic!("r = 17669 is valid"),
+//! };
+//! const W: usize = HQC1.words();
+//! let mut scratch = [0u64; HQC1.scratch_words()];
+//!
+//! // The scheme expands `h` from the public seed; here `h` is x^2 + 1.
+//! let mut h_bytes = [0u8; HQC1.bytes()];
+//! h_bytes[0] = 0b101;
+//! let mut h = [0u64; W];
+//! HQC1.load_bytes(&mut h, &h_bytes)?;
+//!
+//! // Sparse secrets from the scheme's sampler; here r1 = x and r2 = 1.
+//! let (mut r1, mut r2) = ([0u64; W], [0u64; W]);
+//! r1[0] = 0b10;
+//! r2[0] = 1;
+//!
+//! // u = r1 + h r2: start from r1, then add the product.
+//! let mut u = r1;
+//! HQC1.mul_acc(&mut u, &h, &r2, &mut scratch)?;
+//! assert_eq!(u[0], 0b111);
+//!
+//! let mut u_bytes = [0u8; HQC1.bytes()];
+//! HQC1.store_bytes(&mut u_bytes, &u)?;
+//! # Ok::<(), qc_ring::Error>(())
+//! ```
+//!
+//! # BIKE
+//!
+//! BIKE-L1 works in the ring with `r = 12323`, and key generation sets
+//! `h = h1 h0^-1`. [`Ring::invert`] supports every BIKE length; the test
+//! suite checks this against the official known-answer keys.
+//!
+//! ```
+//! use qc_ring::Ring;
+//!
+//! const BIKE1: Ring = match Ring::new(12323) {
+//!     Ok(ring) => ring,
+//!     Err(_) => panic!("r = 12323 is valid"),
+//! };
+//! const W: usize = BIKE1.words();
+//!
+//! // h0 and h1 come from the scheme's sampler, with odd weight. Here
+//! // h0 = 1 + x + x^2 and h1 = x.
+//! let (mut h0, mut h1) = ([0u64; W], [0u64; W]);
+//! h0[0] = 0b111;
+//! h1[0] = 0b10;
+//!
+//! let mut h0_inv = [0u64; W];
+//! let mut scratch = [0u64; BIKE1.invert_scratch_words()];
+//! let invertible = BIKE1.invert(&mut h0_inv, &h0, &mut scratch)?;
+//! // h0 has odd weight and is not all ones, so it is invertible.
+//! assert!(invertible);
+//!
+//! let mut h = [0u64; W];
+//! BIKE1.mul(&mut h, &h1, &h0_inv, &mut scratch)?;
+//!
+//! // Check: h h0 = h1.
+//! let mut check = [0u64; W];
+//! BIKE1.mul(&mut check, &h, &h0, &mut scratch)?;
+//! assert_eq!(check, h1);
+//! # Ok::<(), qc_ring::Error>(())
+//! ```
+//!
 //! # Algorithm
 //!
 //! The full product comes from Toom-3 on 64-bit words from 28 words up
