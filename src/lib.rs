@@ -1,8 +1,20 @@
-//! Multiplication in the ring GF(2)\[x\]/(x^r - 1).
+//! Arithmetic in the ring GF(2)\[x\]/(x^r - 1).
 //!
 //! Multiplying by an element of this ring is multiplying by an `r x r` binary
 //! circulant matrix, the core operation of quasi-cyclic code-based schemes
 //! such as HQC and BIKE.
+//!
+//! # Operations
+//!
+//! All on caller-provided buffers, with no allocation:
+//!
+//! - [`Ring::mul`] and [`Ring::mul_acc`]: `out = a b` and `out = out + a b`.
+//! - [`Ring::square`] and [`Ring::square_n`]: `a^2` and `a^(2^n)`, which
+//!   only move coefficients and need no scratch.
+//! - [`Ring::invert`]: `a^-1`, for prime `r` with 2 primitive mod `r`, as
+//!   in BIKE.
+//! - [`Ring::load_bytes`] and [`Ring::store_bytes`]: the little-endian byte
+//!   encoding of HQC and BIKE.
 //!
 //! # Representation
 //!
@@ -12,8 +24,8 @@
 //! slice in order gives the usual packed bit-vector layout.
 //!
 //! The last word has `64 * words - r` padding bits above `x^(r-1)`.
-//! [`Ring::mul`] **ignores** padding bits of its inputs and **clears** them
-//! in its output.
+//! Every operation **ignores** padding bits of its inputs and **clears**
+//! them in its output.
 //!
 //! # Example
 //!
@@ -80,7 +92,9 @@
 //!   operands marked secret, no branch, conditional move or memory address
 //!   depends on them, for `r` from 1 to 17669 with dense, all-zero and
 //!   sparse operands. A planted early exit on a zero word was reported on
-//!   both targets.
+//!   both targets. The other operations, with every element input
+//!   secret, were checked at `r` = 83, 4096 and 12323 (`invert` at 83 and
+//!   12323); a planted branch in `square_n` was reported.
 //! - **Bare metal under QEMU** (`ct/check-qemu.sh`), on
 //!   `riscv32i-unknown-none-elf` and `thumbv7m-none-eabi`: the product is
 //!   checked on the target, and instructions per call are reported.
@@ -89,7 +103,8 @@
 //!   counters or bounds. This was a pattern review of the compiler output,
 //!   not a proof. Another compiler version may differ. To repeat it, run
 //!   `cargo rustc --release --lib --target <target> -- --emit asm`.
-//! - **Timing, dudect-style** (`examples/ct_timing.rs`), `r = 17669`, 60,000
+//! - **Timing, dudect-style** (`examples/ct_timing.rs`), of [`Ring::mul`],
+//!   `r = 17669`, 60,000
 //!   samples per run. The harness has two controls: `leak` (a multiply that
 //!   skips zero words, which must be flagged) and `null` (the same input in
 //!   both classes, which must not be).
@@ -122,8 +137,10 @@
 #![forbid(unsafe_code)]
 
 mod karatsuba;
+mod power;
 
 use core::fmt;
+use core::hint::black_box;
 use zeroize::Zeroize;
 
 /// Bits per word of a packed ring element.
@@ -144,6 +161,9 @@ pub enum Error {
         /// The length given.
         actual: usize,
     },
+    /// [`Ring::invert`] does not support this `r`: it needs a prime `r` for
+    /// which 2 generates the multiplicative group mod `r`, as in BIKE.
+    InversionUnsupported,
 }
 
 /// Names the argument an [`Error::BufferLength`] refers to.
@@ -158,6 +178,8 @@ pub enum Buffer {
     B,
     /// The scratch buffer.
     Scratch,
+    /// The byte string of [`Ring::load_bytes`] or [`Ring::store_bytes`].
+    Bytes,
 }
 
 impl fmt::Display for Error {
@@ -176,10 +198,18 @@ impl fmt::Display for Error {
                 } else {
                     ""
                 };
+                let unit = if *buffer == Buffer::Bytes {
+                    "bytes"
+                } else {
+                    "words"
+                };
                 write!(
                     f,
-                    "{buffer} buffer has {actual} words, expected {bound}{expected}"
+                    "{buffer} buffer has {actual} {unit}, expected {bound}{expected}"
                 )
+            }
+            Self::InversionUnsupported => {
+                f.write_str("inversion needs a prime r for which 2 generates the group mod r")
             }
         }
     }
@@ -194,6 +224,7 @@ impl fmt::Display for Buffer {
             Self::A => "left operand",
             Self::B => "right operand",
             Self::Scratch => "scratch",
+            Self::Bytes => "byte",
         })
     }
 }
@@ -302,6 +333,259 @@ impl Ring {
         b: &[u64],
         scratch: &mut [u64],
     ) -> Result<(), Error> {
+        self.product(out, a, b, scratch, false)
+    }
+
+    /// Sets `out = out + a * b mod (x^r - 1)`: [`Ring::mul`], with the
+    /// product added to `out` instead of replacing it.
+    ///
+    /// This is the common pattern of quasi-cyclic schemes, such as
+    /// `s = x + h y` in HQC, and it saves a buffer and a pass. Buffers,
+    /// padding and wiping are as for [`Ring::mul`]; padding bits of `out`
+    /// are cleared.
+    ///
+    /// # Errors
+    ///
+    /// As [`Ring::mul`].
+    pub fn mul_acc(
+        &self,
+        out: &mut [u64],
+        a: &[u64],
+        b: &[u64],
+        scratch: &mut [u64],
+    ) -> Result<(), Error> {
+        self.product(out, a, b, scratch, true)
+    }
+
+    /// Sets `out = a^2 mod (x^r - 1)`.
+    ///
+    /// Squaring in characteristic 2 only spreads the coefficients apart, so
+    /// it costs one pass over the words and needs no scratch. `out` and `a`
+    /// must each have exactly [`Ring::words`] words. Padding bits of `a` are
+    /// ignored; padding bits of `out` are cleared.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::BufferLength`] if a length is wrong; `out` is then unchanged.
+    pub fn square(&self, out: &mut [u64], a: &[u64]) -> Result<(), Error> {
+        let w = self.words;
+        check_exact(Buffer::Out, out.len(), w)?;
+        check_exact(Buffer::A, a.len(), w)?;
+        let word = |i: usize| {
+            if i == w - 1 {
+                a[i] & self.last_mask
+            } else {
+                a[i]
+            }
+        };
+        #[allow(
+            clippy::as_conversions,
+            clippy::cast_possible_truncation,
+            reason = "truncation takes one 32-bit half of a word"
+        )]
+        self.fold(out, false, |j| {
+            power::spread((word(j >> 1) >> (32 * (j & 1))) as u32)
+        });
+        Ok(())
+    }
+
+    /// Sets `out = a^(2^n) mod (x^r - 1)`, that is, `a` squared `n` times.
+    ///
+    /// In characteristic 2 this moves coefficient `i` to position
+    /// `i 2^n mod r`, so it costs `r` single-bit moves for any `n`, and
+    /// needs no scratch. The positions depend only on `r` and `n`, which
+    /// must be public. `out` and `a` must each have exactly [`Ring::words`]
+    /// words. Padding bits of `a` are ignored; padding bits of `out` are
+    /// cleared.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::BufferLength`] if a length is wrong; `out` is then unchanged.
+    pub fn square_n(&self, out: &mut [u64], a: &[u64], n: usize) -> Result<(), Error> {
+        let w = self.words;
+        check_exact(Buffer::Out, out.len(), w)?;
+        check_exact(Buffer::A, a.len(), w)?;
+        let r = self.r;
+        let step = power::pow2_mod(n, r);
+        out.fill(0);
+        let mut target = 0;
+        for i in 0..r {
+            let bit = (a[i >> 6] >> (i & 63)) & 1;
+            // When r is even, two coefficients can land on the same position;
+            // XOR adds them, as the Frobenius map requires.
+            out[target >> 6] ^= bit << (target & 63);
+            // target + step mod r, without overflow.
+            target = if target >= r - step {
+                target - (r - step)
+            } else {
+                target + step
+            };
+        }
+        Ok(())
+    }
+
+    /// Minimum scratch length, in words, for [`Ring::invert`]:
+    /// [`Ring::scratch_words`] plus two elements.
+    #[must_use]
+    pub const fn invert_scratch_words(&self) -> usize {
+        self.scratch + 2 * self.words
+    }
+
+    /// Sets `out = a^-1 mod (x^r - 1)`.
+    ///
+    /// Supported when `r` is a prime for which 2 generates the
+    /// multiplicative group mod `r`, as for the BIKE ring lengths. Then
+    /// every invertible `a` has `a^-1 = a^(2^(r - 1) - 2)`, computed by a
+    /// fixed chain of [`Ring::square_n`] and [`Ring::mul`] (Itoh and
+    /// Tsujii) that depends only on `r`. About `2 log2(r)` products.
+    ///
+    /// Returns `Ok(true)` if `a` is invertible, and `Ok(false)` with `out`
+    /// set to zero if not. In this ring `a` is invertible exactly when it
+    /// has odd weight and is not a multiple of `(x^r - 1) / (x - 1)`. The
+    /// flag comes from checking `a * out = 1` without branching, and the
+    /// call makes no branch or memory access that depends on `a`: branch on
+    /// the flag only where invertibility may be public, as in BIKE key
+    /// generation, where it is retried or cannot fail.
+    ///
+    /// `out` and `a` must each have exactly [`Ring::words`] words and
+    /// `scratch` at least [`Ring::invert_scratch_words`]. Padding bits of
+    /// `a` are ignored; padding bits of `out` are cleared. The scratch
+    /// prefix used is zeroed before returning.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::BufferLength`] if a length is wrong.
+    /// - [`Error::InversionUnsupported`] if `r` is not such a prime.
+    ///
+    /// Lengths and `r` are checked before anything is written.
+    #[must_use = "Ok(false) means `a` was not invertible and `out` is zero"]
+    pub fn invert(&self, out: &mut [u64], a: &[u64], scratch: &mut [u64]) -> Result<bool, Error> {
+        let w = self.words;
+        check_exact(Buffer::Out, out.len(), w)?;
+        check_exact(Buffer::A, a.len(), w)?;
+        let needed = self.invert_scratch_words();
+        if scratch.len() < needed {
+            return Err(Error::BufferLength {
+                buffer: Buffer::Scratch,
+                expected: needed,
+                actual: scratch.len(),
+            });
+        }
+        if !power::has_fermat_inverse(self.r) {
+            return Err(Error::InversionUnsupported);
+        }
+
+        let scratch = &mut scratch[..needed];
+        let invertible = {
+            let (t, rest) = scratch.split_at_mut(w);
+            let (u, rest) = rest.split_at_mut(w);
+
+            // With b_k = a^(2^k - 1): b_(j+k) = b_j^(2^k) b_k, and
+            // a^-1 = a^(2^(r-1) - 2) = b_(r-2)^2. Walk the bits of r - 2
+            // from the top, doubling k and adding one where a bit is set.
+            let n = self.r - 2;
+            out.copy_from_slice(a);
+            out[w - 1] &= self.last_mask;
+            let mut k = 1;
+            // Position of the top bit of n. Not `leading_zeros`, which some
+            // targets (RV32IMC) implement with a multiply.
+            let mut top = 0;
+            while n >> (top + 1) != 0 {
+                top += 1;
+            }
+            for bit in (0..top).rev() {
+                self.square_n(t, out, k)?;
+                self.mul(u, t, out, rest)?;
+                out.copy_from_slice(u);
+                k *= 2;
+                if (n >> bit) & 1 == 1 {
+                    self.square(t, out)?;
+                    self.mul(out, t, a, rest)?;
+                    k += 1;
+                }
+            }
+            debug_assert_eq!(k, n);
+            self.square(t, out)?;
+            out.copy_from_slice(t);
+
+            // a * out = 1 exactly when a is invertible. Zero `out` otherwise,
+            // with a mask rather than a branch.
+            self.mul(u, out, a, rest)?;
+            let not_one = u.iter().skip(1).fold(u[0] ^ 1, |acc, &x| acc | x);
+            let invertible = u64::from(not_one == 0);
+            let keep = black_box(0u64.wrapping_sub(invertible));
+            for o in out.iter_mut() {
+                *o &= keep;
+            }
+            invertible == 1
+        };
+        scratch.zeroize();
+        Ok(invertible)
+    }
+
+    /// Byte length of an element: `ceil(r / 8)`.
+    #[must_use]
+    pub const fn bytes(&self) -> usize {
+        self.r.div_ceil(8)
+    }
+
+    /// Reads an element from [`Ring::bytes`] little-endian bytes: the
+    /// coefficient of `x^i` is bit `i % 8` of byte `i / 8`, the layout of
+    /// HQC and BIKE. Bits above `x^(r-1)` in the last byte are ignored.
+    ///
+    /// Constant time in the byte values. `out` must have exactly
+    /// [`Ring::words`] words; its padding bits are cleared.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::BufferLength`] if a length is wrong; `out` is then unchanged.
+    pub fn load_bytes(&self, out: &mut [u64], bytes: &[u8]) -> Result<(), Error> {
+        check_exact(Buffer::Out, out.len(), self.words)?;
+        check_exact(Buffer::Bytes, bytes.len(), self.bytes())?;
+        out.fill(0);
+        for (i, &byte) in bytes.iter().enumerate() {
+            out[i >> 3] |= u64::from(byte) << ((i & 7) * 8);
+        }
+        out[self.words - 1] &= self.last_mask;
+        Ok(())
+    }
+
+    /// Writes an element as [`Ring::bytes`] little-endian bytes, the
+    /// inverse of [`Ring::load_bytes`]. Padding bits of `a` are ignored, and
+    /// the unused high bits of the last byte are written as zero.
+    ///
+    /// Constant time in the coefficient values. `a` must have exactly
+    /// [`Ring::words`] words.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::BufferLength`] if a length is wrong; `out` is then unchanged.
+    pub fn store_bytes(&self, out: &mut [u8], a: &[u64]) -> Result<(), Error> {
+        let w = self.words;
+        check_exact(Buffer::Bytes, out.len(), self.bytes())?;
+        check_exact(Buffer::A, a.len(), w)?;
+        for (i, byte) in out.iter_mut().enumerate() {
+            let word = a[i >> 3]
+                & if i >> 3 == w - 1 {
+                    self.last_mask
+                } else {
+                    u64::MAX
+                };
+            *byte = word.to_le_bytes()[i & 7];
+        }
+        Ok(())
+    }
+
+    /// [`Ring::mul`] and [`Ring::mul_acc`]: the product is added to `out`
+    /// when `accumulate` is set.
+    fn product(
+        &self,
+        out: &mut [u64],
+        a: &[u64],
+        b: &[u64],
+        scratch: &mut [u64],
+        accumulate: bool,
+    ) -> Result<(), Error> {
         let w = self.words;
         check_exact(Buffer::Out, out.len(), w)?;
         check_exact(Buffer::A, a.len(), w)?;
@@ -329,7 +613,7 @@ impl Ring {
             cb[w - 1] &= self.last_mask;
 
             karatsuba::mul(product, ca, cb, karatsuba_scratch);
-            self.reduce(out, product);
+            self.fold(out, accumulate, |j| product[j]);
         }
         // The operand copies and partial products reveal the operands, which
         // may be secret, so they must not outlive the call.
@@ -337,16 +621,19 @@ impl Ring {
         Ok(())
     }
 
-    /// Folds a full product of two reduced elements into `out`.
+    /// Folds a full product of two reduced elements into `out`, replacing
+    /// `out` or, if `accumulate`, adding to it. `product(j)` is word `j` of
+    /// the product, for `j < 2 * words`.
     ///
     /// Both factors have degree below `r`, so the product has degree at most
-    /// `2r - 2` and one fold `low + (p >> r)` reduces it. The branch on
-    /// `r % 64` and the index arithmetic depend only on `r`.
+    /// `2r - 2` and one fold `low + (p >> r)` reduces it. The branches on
+    /// `r % 64`, `accumulate` and the index arithmetic depend only on public
+    /// values.
     #[allow(
         clippy::integer_division_remainder_used,
         reason = "r is public, and the divisor is the constant 64"
     )]
-    fn reduce(&self, out: &mut [u64], product: &[u64]) {
+    fn fold(&self, out: &mut [u64], accumulate: bool, product: impl Fn(usize) -> u64) {
         let w = self.words;
         let q = self.r / WORD_BITS;
         let s = self.r % WORD_BITS;
@@ -354,19 +641,21 @@ impl Ring {
             // Word i of p >> r. When s != 0, q = w - 1 and q + i + 1 <= 2w - 1;
             // when s == 0, q = w and q + i <= 2w - 1.
             let wrapped = if s == 0 {
-                product[q + i]
+                product(q + i)
             } else {
-                (product[q + i] >> s) | (product[q + i + 1] << (WORD_BITS - s))
+                (product(q + i) >> s) | (product(q + i + 1) << (WORD_BITS - s))
             };
             let low = if i == w - 1 {
-                product[i] & self.last_mask
+                product(i) & self.last_mask
             } else {
-                product[i]
+                product(i)
             };
-            *o = low ^ wrapped;
+            let value = low ^ wrapped;
+            *o = if accumulate { *o ^ value } else { value };
         }
-        // Defensive: `low` is masked and `wrapped` has degree at most
-        // `r - 2`, so the padding bits are already clear.
+        // `low` is masked and `wrapped` has degree at most `r - 2`, so the
+        // padding bits of a fresh product are clear; for `mul_acc` this also
+        // clears any padding `out` had.
         out[w - 1] &= self.last_mask;
     }
 }
