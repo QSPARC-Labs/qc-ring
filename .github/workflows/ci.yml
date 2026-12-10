@@ -93,7 +93,7 @@ jobs:
 
   # 32-bit usize and multi-word u128 shifts.
   i686:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -167,24 +167,21 @@ jobs:
   # No branch or memory address that depends on an operand.
   memcheck:
     name: memcheck (${{ matrix.target }} ${{ matrix.features }})
-    runs-on: ${{ matrix.os }}
+    # Pinned to Ubuntu 24.04 (Valgrind 3.22): Valgrind 3.26 on 26.04 stops
+    # with SIGILL in its 32-bit calloc, and some 26.04 runner images lack
+    # the Ubuntu package sources.
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
           # The carry-less multiply base case, legacy and VEX encodings.
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
             features: +pclmulqdq
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
             features: +avx2,+pclmulqdq
-          # Valgrind 3.26 (Ubuntu 26.04) stops with SIGILL in its own 32-bit
-          # calloc replacement before the harness runs; 24.04 ships 3.22.
           - target: i686-unknown-linux-gnu
-            os: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
