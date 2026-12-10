@@ -17,8 +17,9 @@ quasi-cyclic code-based cryptography such as HQC and BIKE.
 - `no_std`, no allocation, no `unsafe`.
 - Coefficient `x^i` is bit `i % 64` of word `i / 64`. Padding bits above
   `x^(r-1)` are ignored on input and cleared on output.
-- Checked against a naive reference for every `r` up to 300, and against
-  SageMath for 24 ring lengths, including those of HQC.
+- Checked against a naive reference for every `r` up to 300, against
+  SageMath (products at 24 ring lengths including those of HQC, squares and
+  inverses), and against the BIKE known-answer keys.
 
 ```rust
 use qc_ring::Ring;
