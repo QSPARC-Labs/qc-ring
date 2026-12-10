@@ -20,7 +20,7 @@ def emit(r, a, b):
     print(r, to_hex(a), to_hex(b), to_hex(c))
 
 print("# qc-ring vectors from %s, seed 20261209" % version())
-for r in [1, 2, 3, 63, 64, 65, 127, 128, 129, 191, 192, 193, 511, 512, 513, 577, 1000, 4096, 17669, 35851, 57637]:
+for r in [1, 2, 3, 63, 64, 65, 127, 128, 129, 191, 192, 193, 511, 512, 513, 577, 1000, 4096, 17669, 35851, 57637, 9851, 19867, 31357]:
     for _ in range(3):
         emit(r, R.random_element(degree=(0, r - 1)), R.random_element(degree=(0, r - 1)))
     emit(r, x^(r - 1), x^(1 % r))               # wraparound: x^r = 1

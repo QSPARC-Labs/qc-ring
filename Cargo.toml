@@ -7,6 +7,8 @@ description = "Allocation-free multiplication in GF(2)[x]/(x^r - 1) for quasi-cy
 license = "Apache-2.0 OR MIT"
 repository = "https://github.com/QSPARC-Labs/qc-ring"
 readme = "README.md"
+# Timing and instruction checks for development; not part of the crate.
+exclude = ["/ct"]
 categories = ["cryptography", "no-std", "mathematics"]
 keywords = ["gf2", "polynomial", "quasi-cyclic", "hqc", "code-based"]
 
@@ -48,7 +50,9 @@ missing_docs = "warn"
 trivial_casts = "warn"
 trivial_numeric_casts = "warn"
 unreachable_pub = "warn"
-unsafe_code = "forbid"
+# Forbidden in the library itself (see src/lib.rs); the timing example
+# needs one instruction to set the AArch64 DIT bit.
+unsafe_code = "deny"
 unused_lifetimes = "warn"
 unused_qualifications = "warn"
 

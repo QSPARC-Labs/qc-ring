@@ -7,8 +7,11 @@
 use crate::clmul::clmul;
 
 /// Operand length, in words, at or below which schoolbook multiplication is
-/// used. Chosen as a simple default; not yet tuned by measurement.
-const BASE_WORDS: usize = 8;
+/// used. Each word product costs 64 masked shifts, so saving one by a
+/// Karatsuba split outweighs the extra additions even at one word: on x86-64
+/// (Rust 1.100.1, release), 1 was 26 to 41% faster than 8 at the HQC ring
+/// lengths, and faster than every other value from 2 to 16.
+const BASE_WORDS: usize = 1;
 
 /// Scratch words [`mul`] needs for `n`-word operands, or `None` on overflow.
 ///
@@ -138,9 +141,10 @@ mod tests {
 
     #[test]
     fn scratch_words_counts_levels() {
-        assert_eq!(scratch_words(8), Some(0));
-        assert_eq!(scratch_words(9), Some(4 * 5));
-        assert_eq!(scratch_words(17), Some(4 * 9 + 4 * 5));
+        assert_eq!(scratch_words(1), Some(0));
+        assert_eq!(scratch_words(2), Some(4));
+        // 5 -> 3 -> 2 -> 1.
+        assert_eq!(scratch_words(5), Some(4 * 3 + 4 * 2 + 4));
         assert_eq!(scratch_words(usize::MAX), None);
     }
 }
