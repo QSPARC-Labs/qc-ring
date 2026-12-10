@@ -1,0 +1,74 @@
+# qc-ring
+
+[![crate][crate-image]][crate-link]
+[![Docs][docs-image]][docs-link]
+![Rust Version][rustc-image]
+![Status][status-image]
+![Apache2/MIT licensed][license-image]
+
+Allocation-free multiplication in GF(2)[x]/(x^r - 1), the ring behind
+quasi-cyclic code-based cryptography such as HQC and BIKE.
+
+## About
+
+- One operation: `Ring::mul(out, a, b, scratch)` for any `r >= 1` whose
+  scratch buffer fits in memory.
+- `no_std`, no allocation, no `unsafe`.
+- Coefficient `x^i` is bit `i % 64` of word `i / 64`. Padding bits above
+  `x^(r-1)` are ignored on input and cleared on output.
+- Checked against a naive reference for every `r` up to 300, and against
+  SageMath for 21 ring lengths, including those of HQC.
+
+```rust
+use qc_ring::Ring;
+
+const RING: Ring = match Ring::new(65) {
+    Ok(ring) => ring,
+    Err(_) => panic!("r = 65 is valid"),
+};
+let mut out = [0u64; RING.words()];
+let mut scratch = [0u64; RING.scratch_words()];
+// x^64 * x = x^65 = 1 in this ring.
+RING.mul(&mut out, &[0, 1], &[2, 0], &mut scratch).expect("lengths match");
+assert_eq!(out, [1, 0]);
+```
+
+## ⚠️ Security Warning
+
+This crate has not been independently audited. **USE AT YOUR OWN RISK!**
+
+It is designed to run in time independent of operand values, but timing
+measurements on one AArch64 CPU found a difference between all-zero and random
+operands, with the cause unresolved. A test with sparse operands, like HQC and
+BIKE secrets, detected no leak on that CPU. See the crate documentation for
+what has and has not been checked before using it on secret data.
+
+## Minimum Supported Rust Version
+
+Rust **1.85** or higher.
+
+## License
+
+Licensed under either of
+
+- [Apache License, Version 2.0](LICENSE-APACHE)
+- [MIT license](LICENSE-MIT)
+
+at your option.
+
+## Contribution
+
+Unless you explicitly state otherwise, any contribution intentionally
+submitted for inclusion in the work by you, as defined in the Apache-2.0
+license, shall be dual licensed as above, without any additional terms or
+conditions.
+
+[//]: # (badges)
+
+[crate-image]: https://img.shields.io/crates/v/qc-ring.svg
+[crate-link]: https://crates.io/crates/qc-ring
+[docs-image]: https://docs.rs/qc-ring/badge.svg
+[docs-link]: https://docs.rs/qc-ring/
+[rustc-image]: https://img.shields.io/badge/rustc-1.85+-blue.svg
+[status-image]: https://img.shields.io/badge/status-prototype-orange.svg
+[license-image]: https://img.shields.io/badge/license-Apache2.0/MIT-blue.svg
