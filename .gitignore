@@ -1,0 +1,3 @@
+/target
+# SageMath writes this preparsed copy next to the script.
+/sage/*.sage.py
