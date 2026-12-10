@@ -47,12 +47,95 @@
 //! # Ok::<(), qc_ring::Error>(())
 //! ```
 //!
+//! # HQC
+//!
+//! HQC-1 works in the ring with `r = 17669`. A public key holds a seed,
+//! from which `h` is expanded, and `s = x + h y`. Encryption computes
+//! `u = r1 + h r2` and `v`, the encoded message plus `s r2 + e`, truncated.
+//! [`Ring::mul_acc`] adds a product into a buffer that already holds the
+//! other terms, so each product is one call. Expanding `h`, sampling the
+//! sparse vectors, encoding the message and truncating `v` are up to the
+//! scheme.
+//!
+//! ```
+//! use qc_ring::Ring;
+//!
+//! const HQC1: Ring = match Ring::new(17669) {
+//!     Ok(ring) => ring,
+//!     Err(_) => panic!("r = 17669 is valid"),
+//! };
+//! const W: usize = HQC1.words();
+//! let mut scratch = [0u64; HQC1.scratch_words()];
+//!
+//! // The scheme expands `h` from the public seed; here `h` is x^2 + 1.
+//! let mut h_bytes = [0u8; HQC1.bytes()];
+//! h_bytes[0] = 0b101;
+//! let mut h = [0u64; W];
+//! HQC1.load_bytes(&mut h, &h_bytes)?;
+//!
+//! // Sparse secrets from the scheme's sampler; here r1 = x and r2 = 1.
+//! let (mut r1, mut r2) = ([0u64; W], [0u64; W]);
+//! r1[0] = 0b10;
+//! r2[0] = 1;
+//!
+//! // u = r1 + h r2: start from r1, then add the product.
+//! let mut u = r1;
+//! HQC1.mul_acc(&mut u, &h, &r2, &mut scratch)?;
+//! assert_eq!(u[0], 0b111);
+//!
+//! let mut u_bytes = [0u8; HQC1.bytes()];
+//! HQC1.store_bytes(&mut u_bytes, &u)?;
+//! # Ok::<(), qc_ring::Error>(())
+//! ```
+//!
+//! # BIKE
+//!
+//! BIKE-L1 works in the ring with `r = 12323`, and key generation sets
+//! `h = h1 h0^-1`. [`Ring::invert`] supports every BIKE length; the test
+//! suite checks this against the official known-answer keys.
+//!
+//! ```
+//! use qc_ring::Ring;
+//!
+//! const BIKE1: Ring = match Ring::new(12323) {
+//!     Ok(ring) => ring,
+//!     Err(_) => panic!("r = 12323 is valid"),
+//! };
+//! const W: usize = BIKE1.words();
+//!
+//! // h0 and h1 come from the scheme's sampler, with odd weight. Here
+//! // h0 = 1 + x + x^2 and h1 = x.
+//! let (mut h0, mut h1) = ([0u64; W], [0u64; W]);
+//! h0[0] = 0b111;
+//! h1[0] = 0b10;
+//!
+//! let mut h0_inv = [0u64; W];
+//! let mut scratch = [0u64; BIKE1.invert_scratch_words()];
+//! let invertible = BIKE1.invert(&mut h0_inv, &h0, &mut scratch)?;
+//! // h0 has odd weight and is not all ones, so it is invertible.
+//! assert!(invertible);
+//!
+//! let mut h = [0u64; W];
+//! BIKE1.mul(&mut h, &h1, &h0_inv, &mut scratch)?;
+//!
+//! // Check: h h0 = h1.
+//! let mut check = [0u64; W];
+//! BIKE1.mul(&mut check, &h, &h0, &mut scratch)?;
+//! assert_eq!(check, h1);
+//! # Ok::<(), qc_ring::Error>(())
+//! ```
+//!
 //! # Algorithm
 //!
-//! The full product comes from Toom-3 on 64-bit words from 28 words up
+//! The product comes from Toom-3 on 64-bit words from 28 words up
 //! (Bodrato's points 0, 1, x, x + 1 and infinity, so that it needs only XOR
-//! and shifts), recursive Karatsuba below that, then one fold reduces it
-//! modulo `x^r - 1`. The base case depends on the target's word size:
+//! and shifts) and recursive Karatsuba below that. The top Toom-3 level
+//! reduces each of its five partial products modulo `x^r - 1` into `out` as
+//! soon as it is known, so the full product is never stored, and the
+//! padding bits of the operands are masked as they are read rather than in
+//! copies. The levels below keep part of their work in their own output
+//! (for Karatsuba, Thomé's layout). The base case depends on the target's
+//! word size:
 //!
 //! - 64-bit targets: masked shift-and-add on up to 8 words, written so the
 //!   compiler can vectorize it.
@@ -61,31 +144,86 @@
 //!   take one Karatsuba step over three 3-word combs, which fit in its
 //!   registers.
 //!
-//! Instructions and stack per `mul` under QEMU (Rust 1.100.1, release):
+//! Instructions and stack per `mul` under QEMU (Rust 1.100.1, release),
+//! and the scratch it needs on these 32-bit targets:
 //!
-//! | `r` | RV32I | Cortex-M3 | Stack, RV32I | Stack, Cortex-M3 |
-//! |---|---|---|---|---|
-//! | 12323 | 3.50 M | 3.90 M | 880 B | 1116 B |
-//! | 17669 | 5.87 M | 6.52 M | 912 B | 1108 B |
-//! | 24659 | 9.27 M | 11.0 M | 916 B | 1140 B |
-//! | 35851 | 17.1 M | 19.1 M | 1008 B | 1244 B |
-//! | 40973 | 20.2 M | 22.9 M | 1012 B | 1276 B |
-//! | 57637 | 33.2 M | 37.3 M | 1044 B | 1268 B |
+//! | `r` | RV32I | Cortex-M3 | Stack, RV32I | Stack, Cortex-M3 | Scratch |
+//! |---|---|---|---|---|---|
+//! | 12323 | 3.52 M | 3.92 M | 1040 B | 1068 B | 5648 B |
+//! | 17669 | 5.91 M | 6.55 M | 1072 B | 1060 B | 8304 B |
+//! | 24659 | 9.37 M | 11.0 M | 1092 B | 1096 B | 11456 B |
+//! | 35851 | 17.2 M | 19.2 M | 1184 B | 1204 B | 16528 B |
+//! | 40973 | 20.4 M | 23.0 M | 1204 B | 1240 B | 18912 B |
+//! | 57637 | 33.5 M | 37.5 M | 1236 B | 1232 B | 26720 B |
 //!
-//! `invert` takes 65.8 M (RV32I) and 73.7 M (Cortex-M3) instructions at
-//! r = 12323, and 429 M and 486 M at r = 40973.
+//! `invert` takes 66.1 M (RV32I) and 74.0 M (Cortex-M3) instructions at
+//! r = 12323, and 432 M and 488 M at r = 40973.
 //!
 //! These are instruction counts, not cycles: QEMU does not model the
 //! pipeline or memory of a real core.
+//!
+//! ## Carry-less multiply
+//!
+//! When the build enables a carry-less multiply instruction, the base case
+//! uses it instead, on up to 20 words, and the product is Karatsuba alone:
+//! Toom-3 over this base case was slower at every length measured. The top
+//! Karatsuba level then reduces its three partial products into `out` as
+//! they are known, as the top Toom-3 level does, and operand padding is
+//! masked as it is read, down to the base case. The choice is made at
+//! compile time from the target features:
+//!
+//! - x86-64: PCLMULQDQ, with `-C target-feature=+pclmulqdq` or a
+//!   `-C target-cpu` that has it, such as `native` on most CPUs since 2010.
+//! - AArch64: PMULL, with the `aes` target feature, which Rust's
+//!   `aarch64-apple-darwin` target enables by default.
+//!
+//! There is no runtime detection: a build without the feature uses the
+//! portable base case on every CPU. The base case splits the operands into
+//! lanes of two words and multiplies each pair of lanes with three
+//! carry-less multiplies (one Karatsuba step). Its `unsafe` blocks only call
+//! `core::arch` intrinsics on values.
+//!
+//! Median time per call on x86-64 (Intel Core Ultra 5 238V, Rust 1.100.1,
+//! one core pinned, 2026-12-10), from `examples/bench.rs`
+//! (`taskset -c 2 cargo run --release --example bench -- [invert] r...`,
+//! with `RUSTFLAGS="-C target-feature=+pclmulqdq"` for the second column);
+//! medians of repeated runs differed by up to 4%:
+//!
+//! | `r` | `mul`, portable | `mul`, PCLMULQDQ |
+//! |---|---|---|
+//! | 12323 | 149 us | 4.0 us |
+//! | 17669 | 252 us | 7.1 us |
+//! | 24659 | 464 us | 11.9 us |
+//! | 35851 | 728 us | 23.5 us |
+//! | 40973 | 925 us | 27.7 us |
+//! | 57637 | 1.48 ms | 48.0 us |
+//!
+//! `invert` takes 0.24, 0.59 and 1.17 ms at r = 12323, 24659 and 40973 with
+//! PCLMULQDQ, against 2.77, 9.41 and 19.4 ms without; most of what remains
+//! is `square_n`.
 //!
 //! # Constant time
 //!
 //! The sequence of operations is designed to depend only on `r`, never on
 //! operand values: no branches, early exits, or memory indices derived from
-//! operands, and no multiply or divide instructions, whose timing depends on
-//! their operands on some cores (such as Cortex-M3 and RV32I). Every mask
-//! passes through [`core::hint::black_box`], so the optimizer cannot turn it
-//! back into a branch. What has been checked (Rust 1.100.1, release):
+//! operands, and no integer multiply or divide instructions, whose timing
+//! depends on their operands on some cores (such as Cortex-M3 and RV32I).
+//! The bit masks of the portable base cases and the result mask of
+//! [`Ring::invert`] pass through [`core::hint::black_box`], which keeps the
+//! optimizer from seeing their values. That is best effort, so the compiled
+//! code is checked as listed below.
+//!
+//! No instruction is guaranteed to take data-independent time unless the
+//! CPU vendor says so. Intel lists the instructions whose timing it
+//! guarantees not to depend on their data operands (data operand
+//! independent timing, DOIT); PCLMULQDQ is on the list. On CPUs
+//! that enumerate the DOITM control (Ice Lake and later cores), the
+//! guarantee holds only while the operating system has set DOITM (bit 0 of
+//! MSR `IA32_UARCH_MISC_CTL`); earlier cores behave as if it were set. Arm
+//! makes the same guarantee for PMULL, EOR and its other listed
+//! instructions only while `PSTATE.DIT` is set. This crate sets neither:
+//! that is up to the operating system or the caller. What has been checked
+//! (Rust 1.100.1, release):
 //!
 //! - **Instructions** (`ct/check-instructions.sh`): the library for
 //!   `thumbv7m-none-eabi`, `thumbv7em-none-eabi`, `riscv32i-unknown-none-elf`
@@ -96,18 +234,29 @@
 //!   `x86_64-unknown-linux-gnu` and `i686-unknown-linux-gnu` (which runs
 //!   the 32-bit base case): with both
 //!   operands marked secret, no branch, conditional move or memory address
-//!   depends on them, for `r` from 1 to 17669 with dense, all-zero and
-//!   sparse operands. A planted early exit on a zero word was reported on
+//!   depends on them, for `r` = 1, 63, 64, 65, 127, 1000, 4096 and 17669
+//!   with dense, all-zero and sparse operands. A planted early exit on a zero word was reported on
 //!   both targets. The other operations, with every element input
 //!   secret, were checked at `r` = 83, 4096 and 12323 (`invert` at 83 and
-//!   12323); a planted branch in `square_n` was reported.
+//!   12323); a planted branch in `square_n` was reported. The same holds on
+//!   x86-64 with the PCLMULQDQ base case, in its SSE and VEX encodings
+//!   (`+pclmulqdq` and `+avx2,+pclmulqdq`); a planted branch on an operand
+//!   word in that base case was reported.
 //! - **BINSEC** (`ct/check-checkct.sh`, through cargo-checkct), on the
-//!   compiled code for `thumbv7m-none-eabi` and `riscv32i-unknown-none-elf`:
-//!   with every element input secret, no branch, memory address, or
-//!   multiply or divide operand depends on them, for `mul`, `mul_acc`,
-//!   `square`, `square_n` and `invert` at `r = 83` and `mul` at
-//!   `r = 17669`. Planted branches in `square` and in the Karatsuba
-//!   recursion, and a planted multiply, were reported on both targets.
+//!   compiled code for `thumbv7m-none-eabi`, `riscv32i-unknown-none-elf`
+//!   and `x86_64-unknown-linux-gnu` with PCLMULQDQ: with every element
+//!   input secret, no branch, memory address, or multiply or divide operand
+//!   depends on them, for `mul`, `mul_acc`, `square`, `square_n` and
+//!   `invert` at `r = 83` and `mul` at `r = 17669`. Planted branches in
+//!   `square` and in the Karatsuba recursion, and a planted multiply, were
+//!   reported on both 32-bit targets, and a planted branch in the
+//!   PCLMULQDQ base case on x86-64.
+//! - **Intel's DOIT list** (`ct/check-doit.sh`): every instruction of the
+//!   x86-64 library built with `+pclmulqdq` is on the list, apart from
+//!   jumps, calls and returns, which the checks above cover. Built with AVX
+//!   (`+avx2` or `-C target-cpu=native`), the compiler also moves and
+//!   zeroes data with VMOVUPS, VMOVAPS and VXORPS, which are not on the
+//!   list, though their SSE forms are.
 //! - **Bare metal under QEMU** (`ct/check-qemu.sh`), on
 //!   `riscv32i-unknown-none-elf` and `thumbv7m-none-eabi`: the product is
 //!   checked on the target, and instructions per call are reported.
@@ -116,32 +265,31 @@
 //!   counters or bounds. This was a pattern review of the compiler output,
 //!   not a proof. Another compiler version may differ. To repeat it, run
 //!   `cargo rustc --release --lib --target <target> -- --emit asm`.
-//! - **Timing, dudect-style** (`examples/ct_timing.rs`), of [`Ring::mul`],
-//!   `r = 17669`, 60,000
-//!   samples per run. The harness has two controls: `leak` (a multiply that
-//!   skips an all-zero operand, which must be flagged) and `null` (the same
-//!   input in both classes, which must not be).
-//!   - x86-64 (Intel Core Ultra 5 238V): `leak` max |t| 41,046 (flagged),
-//!     `null` 1.11; fixed all-zero, dense and sparse `b` against random `b`
-//!     gave 1.44, 2.23 and 1.22, and all-zero with the caches evicted before
-//!     each call 1.23. No leak detected.
-//!   - The same modes and controls, on the same CPU, for [`Ring::mul_acc`]
-//!     (60,000 samples), [`Ring::square`] and [`Ring::square_n`] (200,000)
-//!     at `r = 17669`, and [`Ring::invert`] (10,000) at `r = 12323` with
-//!     odd-weight inputs: every `leak` control was flagged, and no other run
-//!     reached |t| 4.5 (largest 4.18, for `square` with all-zero input,
-//!     then 1.38 and 1.98 on reruns).
-//!   - AArch64: the `timing-aarch64` CI job runs every operation and mode
-//!     on a GitHub macOS runner, with DIT off and on. Results from a shared
-//!     virtual machine are weak evidence either way. An earlier version of this
-//!     crate, with a different base case, showed all-zero `b` against random
-//!     `b` at |t| 7.35 and 8.05 on one Apple CPU with DIT off, before the
-//!     mask barrier and the controls were added; the same version on the CI
-//!     runner showed no leak with DIT off or on. The cause of the first
-//!     result is unresolved. One candidate is the CPU's data-memory-dependent
-//!     prefetcher, which reacts to operand words that look like pointers
-//!     (random words can, zero words cannot) and which DIT turns off on
-//!     recent Apple CPUs.
+//! - **Timing, dudect-style** (`examples/ct_timing.rs`), 2026-12-10, on an
+//!   Intel Core Ultra 5 238V (x86-64), one core pinned, Rust 1.100.1, for
+//!   the portable and `+pclmulqdq` builds, each with and without a 4 MB
+//!   cache eviction before every call. Inputs are staged in batches, the
+//!   same way for both classes. [`Ring::mul`], [`Ring::mul_acc`],
+//!   [`Ring::square`] and [`Ring::square_n`] were timed at `r = 17669` with
+//!   60,000 samples, and [`Ring::invert`] at `r = 12323` with 4,000. The
+//!   harness has two controls: `leak` (an operation that skips an all-zero
+//!   input, which must be flagged) and `null` (the same input in both
+//!   classes, which must not be).
+//!   - Every `leak` control was flagged (|t| 1,494 to 10,933 over 8 runs),
+//!     and the `null` controls stayed below |t| 2.22.
+//!   - All-zero, dense and sparse inputs for `mul`, dense for `mul_acc`,
+//!     `square` and `square_n`, and sparse of weight 71 for `invert`: no
+//!     leak detected in 32 runs, largest |t| 2.34. A cold-cache flag that
+//!     the earlier harness gave for the `+pclmulqdq` build does not appear
+//!     with the current one. Whether DOITM was set was not checked (reading
+//!     the MSR needs root).
+//!   - AArch64: the evidence is the `timing-aarch64` CI job, which runs
+//!     every operation and mode on a GitHub macOS runner (the PMULL base
+//!     case) with DIT off and on; it has not yet been rerun on this code.
+//!     Results from a shared virtual machine are weak evidence either way.
+//!     Version 0.1.0 timed an all-zero `b` differently from a random `b`
+//!     (|t| 7.35 and 8.05) on one Apple CPU with DIT off. That run predates
+//!     the staging fix and has not been retested; its cause is unresolved.
 //!
 //! The secrets of HQC and BIKE are sparse, so most of their words are zero.
 //! On AArch64, set DIT before multiplying secret operands where the CPU
@@ -153,11 +301,54 @@
 //! Prototype. No independent review. Not for production use.
 
 #![no_std]
-#![forbid(unsafe_code)]
+// `forbid` cannot be relaxed by the `allow(unsafe_code)` of the `clmul`
+// module, so builds that compile that module use `deny`; every other build
+// keeps `forbid`.
+#![cfg_attr(
+    not(any(
+        all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+        all(target_arch = "aarch64", target_feature = "aes")
+    )),
+    forbid(unsafe_code)
+)]
+#![cfg_attr(
+    any(
+        all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+        all(target_arch = "aarch64", target_feature = "aes")
+    ),
+    deny(unsafe_code)
+)]
 
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+    all(target_arch = "aarch64", target_feature = "aes")
+))]
+mod clmul;
 mod karatsuba;
 mod power;
+// Not used by the product in builds with the carry-less multiply.
+#[cfg(any(
+    test,
+    not(any(
+        all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+        all(target_arch = "aarch64", target_feature = "aes")
+    ))
+))]
 mod toom;
+
+// The top level of the product. With the carry-less multiply as the base
+// case (module `clmul`), the product is Karatsuba alone: Toom-3 over it was
+// slower at every length measured.
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+    all(target_arch = "aarch64", target_feature = "aes")
+))]
+use karatsuba::{mul_pieces, pieces_scratch_words};
+#[cfg(not(any(
+    all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+    all(target_arch = "aarch64", target_feature = "aes")
+)))]
+use toom::{mul_pieces, pieces_scratch_words};
 
 use core::fmt;
 use core::hint::black_box;
@@ -257,7 +448,6 @@ pub struct Ring {
     r: usize,
     words: usize,
     last_mask: u64,
-    product_scratch: usize,
     scratch: usize,
 }
 
@@ -266,8 +456,9 @@ impl Ring {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidDegree`] if `r` is zero, or if the scratch buffer
-    /// would exceed `isize::MAX` bytes, the largest slice Rust allows.
+    /// [`Error::InvalidDegree`] if `r` is zero, or if the scratch buffer of
+    /// [`Ring::invert`], the largest, would exceed `isize::MAX` bytes, the
+    /// largest slice Rust allows.
     pub const fn new(r: usize) -> Result<Self, Error> {
         if r == 0 {
             return Err(Error::InvalidDegree);
@@ -283,18 +474,16 @@ impl Ring {
         } else {
             (1u64 << bits_in_last) - 1
         };
-        let Some(product_scratch) = toom::scratch_words(words) else {
+        let Some(scratch) = pieces_scratch_words(words) else {
             return Err(Error::InvalidDegree);
         };
-        // Two masked operand copies and the 2w-word product, then the scratch
-        // of the recursive product.
-        // `4 * words` cannot overflow: `words <= usize::MAX / 64 + 1`.
-        let Some(scratch) = (4 * words).checked_add(product_scratch) else {
+        // The scratch of `invert` is the largest buffer, so if it fits in a
+        // slice so does every other one. `2 * words` cannot overflow:
+        // `words <= usize::MAX / 64 + 1`.
+        let Some(invert_scratch) = scratch.checked_add(2 * words) else {
             return Err(Error::InvalidDegree);
         };
-        // Scratch is the largest buffer, so if it fits in a slice so does
-        // every other one.
-        match scratch.checked_mul(size_of::<u64>()) {
+        match invert_scratch.checked_mul(size_of::<u64>()) {
             Some(bytes) if bytes <= isize::MAX.unsigned_abs() => {}
             _ => return Err(Error::InvalidDegree),
         }
@@ -302,7 +491,6 @@ impl Ring {
             r,
             words,
             last_mask,
-            product_scratch,
             scratch,
         })
     }
@@ -321,8 +509,16 @@ impl Ring {
 
     /// Minimum scratch length, in words, for [`Ring::mul`].
     ///
-    /// Roughly `8 * words()`: `4 * words()` for the operand copies and the
-    /// full product, and about as much again for Toom-3 and Karatsuba.
+    /// About `3.7 * words()` at the HQC and BIKE ring lengths, and at most
+    /// `4.1 * words()`: `8/3 * words()` for the partial products of the top
+    /// Toom-3 level and about `words()` for the levels below. Below 28 words,
+    /// the full product of `2 * words()` and the scratch of Karatsuba.
+    ///
+    /// Builds with the carry-less multiply (see the crate documentation) need
+    /// less: about `3 * words()`, `2 * words()` for the partial products of
+    /// the top Karatsuba level and about `words()` for the levels below, and
+    /// `2 * words()` up to 20 words. Size buffers from this function, not
+    /// from a number computed for another build.
     #[must_use]
     pub const fn scratch_words(&self) -> usize {
         self.scratch
@@ -336,9 +532,10 @@ impl Ring {
     ///
     /// During the call, the first [`Ring::scratch_words`] words of `scratch`
     /// hold operand-derived intermediates; on `Ok` they are all zero again.
-    /// Words past that prefix are not touched. The base case also uses about
-    /// 720 bytes of stack for operand-derived words, which it zeroes before
-    /// returning. Wiping `a`, `b` and `out` is up to the caller, and copies
+    /// Words past that prefix are not touched. The base case also keeps
+    /// operand-derived words on the stack, which it zeroes before returning:
+    /// about 720 bytes on 64-bit targets, 640 with the carry-less multiply,
+    /// and less on 32-bit targets. Wiping `a`, `b` and `out` is up to the caller, and copies
     /// the compiler keeps in registers or spills to the stack are not
     /// covered.
     ///
@@ -404,7 +601,7 @@ impl Ring {
             clippy::cast_possible_truncation,
             reason = "truncation takes one 32-bit half of a word"
         )]
-        self.fold(out, false, |j| {
+        self.fold(out, |j| {
             power::spread((word(j >> 1) >> (32 * (j & 1))) as u32)
         });
         Ok(())
@@ -508,12 +705,8 @@ impl Ring {
             out.copy_from_slice(a);
             out[w - 1] &= self.last_mask;
             let mut k = 1;
-            // Position of the top bit of n. Not `leading_zeros`, which some
-            // targets (RV32IMC) implement with a multiply.
-            let mut top = 0;
-            while n >> (top + 1) != 0 {
-                top += 1;
-            }
+            // n >= 1, since r >= 3 here.
+            let top = power::top_bit(n);
             for bit in (0..top).rev() {
                 self.square_n(t, out, k)?;
                 self.mul(u, t, out, rest)?;
@@ -620,41 +813,80 @@ impl Ring {
         }
 
         let scratch = &mut scratch[..self.scratch];
-        {
-            let (ca, rest) = scratch.split_at_mut(w);
-            let (cb, rest) = rest.split_at_mut(w);
-            let (product, rest) = rest.split_at_mut(2 * w);
-            let product_scratch = &mut rest[..self.product_scratch];
-
-            // Masking the copies makes the result independent of input
-            // padding, without a data-dependent check.
-            ca.copy_from_slice(a);
-            cb.copy_from_slice(b);
-            ca[w - 1] &= self.last_mask;
-            cb[w - 1] &= self.last_mask;
-
-            toom::mul(product, ca, cb, product_scratch);
-            self.fold(out, accumulate, |j| product[j]);
+        if !accumulate {
+            out.fill(0);
         }
-        // The operand copies and partial products reveal the operands, which
-        // may be secret, so they must not outlive the call.
+        // The padding bits of `a` and `b` are masked as they are read, so
+        // the result does not depend on them, without a data-dependent
+        // check. Each piece of the product is reduced as it arrives.
+        mul_pieces(a, b, self.last_mask, scratch, |offset, piece| {
+            self.add_piece(out, offset, piece);
+        });
+        // A product of reduced elements has no padding bits; for `mul_acc`
+        // this clears any padding `out` had.
+        out[w - 1] &= self.last_mask;
+        // The partial products reveal the operands, which may be secret, so
+        // they must not outlive the call.
         scratch.zeroize();
         Ok(())
     }
 
-    /// Folds a full product of two reduced elements into `out`, replacing
-    /// `out` or, if `accumulate`, adding to it. `product(j)` is word `j` of
-    /// the product, for `j < 2 * words`.
+    /// Adds `x^(64 offset) piece`, a piece of the product of two reduced
+    /// elements, to `out`, reduced modulo `x^r - 1`. The piece must lie
+    /// within the `2 * words` words of the product and have no bit at
+    /// `2r - 1` or above, as holds for the pieces of [`mul_pieces`].
     ///
-    /// Both factors have degree below `r`, so the product has degree at most
-    /// `2r - 2` and one fold `low + (p >> r)` reduces it. The branches on
-    /// `r % 64`, `accumulate` and the index arithmetic depend only on public
-    /// values.
+    /// `x^r = 1` moves bit `r + j` to bit `j`. The bits of the piece at `r`
+    /// and above that share the word of `x^(r-1)` are added to `out` both
+    /// there, as padding, and moved down; the caller clears the padding
+    /// once every piece is in. The branches on `r % 64` and the ranges
+    /// depend only on public values.
     #[allow(
         clippy::integer_division_remainder_used,
         reason = "r is public, and the divisor is the constant 64"
     )]
-    fn fold(&self, out: &mut [u64], accumulate: bool, product: impl Fn(usize) -> u64) {
+    fn add_piece(&self, out: &mut [u64], offset: usize, piece: &[u64]) {
+        let w = self.words;
+        let q = self.r / WORD_BITS;
+        let s = self.r % WORD_BITS;
+        let end = offset + piece.len();
+        debug_assert!(end <= 2 * w);
+        // Words below word w, as they are.
+        for t in offset..end.min(w) {
+            out[t] ^= piece[t - offset];
+        }
+        // Word t from word q up, moved down by r bits. When s == 0, q = w
+        // and t - q < w. When s != 0, q = w - 1, and word t goes to words
+        // t - q and t - q - 1. Only t = 2w - 1 reaches t - q = w, and the
+        // bits it would put there are at 2r - 1 or above, so zero.
+        for t in offset.max(q)..end {
+            let x = piece[t - offset];
+            let i = t - q;
+            if s == 0 {
+                out[i] ^= x;
+            } else {
+                if i < w {
+                    out[i] ^= x >> s;
+                }
+                if i > 0 {
+                    out[i - 1] ^= x << (WORD_BITS - s);
+                }
+            }
+        }
+    }
+
+    /// Writes into `out` the reduction of a full product of two reduced
+    /// elements. `product(j)` is word `j` of the product, for
+    /// `j < 2 * words`.
+    ///
+    /// Both factors have degree below `r`, so the product has degree at most
+    /// `2r - 2` and one fold `low + (p >> r)` reduces it. The branches on
+    /// `r % 64` and the index arithmetic depend only on public values.
+    #[allow(
+        clippy::integer_division_remainder_used,
+        reason = "r is public, and the divisor is the constant 64"
+    )]
+    fn fold(&self, out: &mut [u64], product: impl Fn(usize) -> u64) {
         let w = self.words;
         let q = self.r / WORD_BITS;
         let s = self.r % WORD_BITS;
@@ -671,13 +903,10 @@ impl Ring {
             } else {
                 product(i)
             };
-            let value = low ^ wrapped;
-            *o = if accumulate { *o ^ value } else { value };
+            *o = low ^ wrapped;
         }
         // `low` is masked and `wrapped` has degree at most `r - 2`, so the
-        // padding bits of a fresh product are clear; for `mul_acc` this also
-        // clears any padding `out` had.
-        out[w - 1] &= self.last_mask;
+        // padding bits are clear.
     }
 }
 

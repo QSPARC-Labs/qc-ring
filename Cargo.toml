@@ -7,8 +7,8 @@ description = "Constant-time, allocation-free arithmetic in GF(2)[x]/(x^r - 1) f
 license = "Apache-2.0 OR MIT"
 repository = "https://github.com/QSPARC-Labs/qc-ring"
 readme = "README.md"
-# Timing and instruction checks for development; not part of the crate.
-exclude = ["/ct"]
+# Ship only what users need; the checks in ct/ and CI stay in the repository.
+include = ["/src", "/tests", "/examples", "/README.md", "/CHANGELOG.md", "/SECURITY.md", "/LICENSE-APACHE", "/LICENSE-MIT"]
 categories = ["cryptography", "no-std", "mathematics"]
 keywords = ["gf2", "quasi-cyclic", "hqc", "bike", "constant-time"]
 

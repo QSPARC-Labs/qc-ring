@@ -1,0 +1,406 @@
+//! Base case of the product on the CPU's carry-less multiply: PCLMULQDQ on
+//! x86-64 and PMULL on AArch64, each of which multiplies two 64-bit words as
+//! polynomials over GF(2) into 128 bits.
+//!
+//! Compiled only when the instruction is enabled for the whole build (see
+//! the crate documentation), and the only module of the crate with `unsafe`
+//! code: the `core::arch` intrinsics must be called in an `unsafe` block even
+//! when their target feature is enabled at compile time. Each block calls
+//! intrinsics on values only, never on pointers, so the one thing it relies
+//! on is that the CPU has the instruction, and its `SAFETY` comment says why.
+//!
+//! The operands are split into lanes of two words. Each pair of lanes is
+//! multiplied by one Karatsuba step on words, three carry-less multiplies,
+//! and the product is formed one lane at a time from the pairs that land
+//! on it. Every loop bound depends only on the operand length. The
+//! threshold and the choice of Karatsuba alone above this base case were
+//! measured at the HQC and BIKE ring lengths on x86-64 (Rust 1.100.1): base
+//! cases of 20 to 32 words were within about 10% of each other and 15% or
+//! more faster than 16 words at some lengths; 20 has the least code. A
+//! 256-bit VPCLMULQDQ variant was no faster on the CPU measured, and
+//! Valgrind cannot run it, so it is left out.
+
+#![allow(unsafe_code)]
+
+use zeroize::Zeroize;
+
+/// Operand length, in 64-bit words, at or below which this base case is
+/// used.
+pub(crate) const BASE_WORDS: usize = 20;
+
+/// Lanes of two words in an operand of `BASE_WORDS` words.
+const LANES: usize = BASE_WORDS.div_ceil(2);
+
+/// Writes `a * b` into `out` for operands of `n <= BASE_WORDS` words,
+/// dispatching on the public number of lanes so that each size gets
+/// fixed-size, unrolled code.
+///
+/// Contract as for the portable base case: `a.len() == b.len() == n`,
+/// `out.len() == 2 * n`, and the last word of `a` and of `b` is read through
+/// the mask `last`.
+pub(crate) fn mul(out: &mut [u64], a: &[u64], b: &[u64], last: u64) {
+    match a.len().div_ceil(2) {
+        1 => mul_lanes::<1>(out, a, b, last),
+        2 => mul_lanes::<2>(out, a, b, last),
+        3 => mul_lanes::<3>(out, a, b, last),
+        4 => mul_lanes::<4>(out, a, b, last),
+        5 => mul_lanes::<5>(out, a, b, last),
+        6 => mul_lanes::<6>(out, a, b, last),
+        7 => mul_lanes::<7>(out, a, b, last),
+        8 => mul_lanes::<8>(out, a, b, last),
+        9 => mul_lanes::<9>(out, a, b, last),
+        10 => mul_lanes::<10>(out, a, b, last),
+        _ => unreachable!("clmul::mul: operands longer than BASE_WORDS"),
+    }
+}
+
+/// Writes `a * b` into `out` for operands of `2 L - 1` or `2 L` words; an
+/// odd length is padded with a zero word. The last word of each operand is
+/// read through `last`.
+///
+/// With lanes `x_i = x_i0 + t x_i1` and `y_j` likewise, where `t = x^64`,
+/// each lane product is `l + t m + t^2 h` with `l = x_i0 y_j0`,
+/// `h = x_i1 y_j1` and `m = (x_i0 + x_i1)(y_j0 + y_j1) + l + h`. The lanes
+/// of the product are formed in order: for lane `k`, the sums of `l`, `h`
+/// and `(x_i0 + x_i1)(y_j0 + y_j1)` over `i + j = k` are accumulated in
+/// registers, and `m` is formed from them once.
+fn mul_lanes<const L: usize>(out: &mut [u64], a: &[u64], b: &[u64], last: u64) {
+    let n = a.len();
+    debug_assert!(n.div_ceil(2) == L && b.len() == n && out.len() == 2 * n);
+    let mut x = [Lane::zero(); LANES];
+    let mut y = [Lane::zero(); LANES];
+    let mut fx = [Lane::zero(); LANES];
+    let mut fy = [Lane::zero(); LANES];
+    // Lane L - 1 holds the last word, read through `last`: its low word
+    // when n is odd, with the zero padding above it, else its high word.
+    // The choice depends only on n.
+    let last_lane = |v: &[u64]| {
+        if n & 1 == 1 {
+            Lane::new(v[n - 1] & last, 0)
+        } else {
+            Lane::new(v[n - 2], v[n - 1] & last)
+        }
+    };
+    for i in 0..L - 1 {
+        x[i] = Lane::new(a[2 * i], a[2 * i + 1]);
+        y[i] = Lane::new(b[2 * i], b[2 * i + 1]);
+    }
+    x[L - 1] = last_lane(a);
+    y[L - 1] = last_lane(b);
+    for i in 0..L {
+        fx[i] = x[i].fold();
+        fy[i] = y[i].fold();
+    }
+
+    // Lane k of the product is low_k + t m_k + t (m_(k-1) + t high_(k-1)),
+    // where the last two terms are carried over from k - 1. The product has
+    // 2n words, so an odd-length product ends one lane early: its last lane
+    // is zero and is not written.
+    let mut carry = Lane::zero();
+    for k in 0..n {
+        let mut low = Lane::zero();
+        let mut high = Lane::zero();
+        let mut mid = Lane::zero();
+        for i in k.saturating_sub(L - 1)..=k.min(L - 1) {
+            let j = k - i;
+            low = low.xor(x[i].mul_low(y[j]));
+            high = high.xor(x[i].mul_high(y[j]));
+            mid = mid.xor(fx[i].mul_low(fy[j]));
+        }
+        let m = mid.xor(low).xor(high);
+        let lane = low.xor(m.shift_up()).xor(carry);
+        carry = high.xor(m.shift_down());
+        (out[2 * k], out[2 * k + 1]) = lane.words();
+    }
+
+    // The lanes are derived from the operands, which may be secret.
+    x.zeroize();
+    y.zeroize();
+    fx.zeroize();
+    fy.zeroize();
+}
+
+#[cfg(target_arch = "x86_64")]
+use core::arch::x86_64::{
+    __m128i, _mm_clmulepi64_si128, _mm_cvtsi128_si64, _mm_set_epi64x, _mm_shuffle_epi32,
+    _mm_slli_si128, _mm_srli_si128, _mm_unpackhi_epi64, _mm_xor_si128,
+};
+
+/// Two words `w0 + x^64 w1` in one 128-bit register.
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy)]
+struct Lane(__m128i);
+
+// Every intrinsic below needs SSE2, which every x86-64 CPU has and the
+// x86-64 targets enable, except `_mm_clmulepi64_si128`, which needs
+// PCLMULQDQ. None takes a pointer, so the CPU features are their only
+// precondition.
+#[cfg(target_arch = "x86_64")]
+impl Lane {
+    #[inline(always)]
+    fn zero() -> Self {
+        Self::new(0, 0)
+    }
+
+    #[inline(always)]
+    #[allow(
+        clippy::as_conversions,
+        clippy::cast_possible_wrap,
+        reason = "the casts reinterpret the bits of each word"
+    )]
+    fn new(w0: u64, w1: u64) -> Self {
+        // SAFETY: needs only SSE2, which every x86-64 CPU has.
+        Self(unsafe { _mm_set_epi64x(w1 as i64, w0 as i64) })
+    }
+
+    #[inline(always)]
+    #[allow(
+        clippy::as_conversions,
+        clippy::cast_sign_loss,
+        reason = "the casts reinterpret the bits of each word"
+    )]
+    fn words(self) -> (u64, u64) {
+        // SAFETY: needs only SSE2, which every x86-64 CPU has.
+        unsafe {
+            (
+                _mm_cvtsi128_si64(self.0) as u64,
+                _mm_cvtsi128_si64(_mm_unpackhi_epi64(self.0, self.0)) as u64,
+            )
+        }
+    }
+
+    #[inline(always)]
+    fn xor(self, other: Self) -> Self {
+        // SAFETY: needs only SSE2, which every x86-64 CPU has.
+        Self(unsafe { _mm_xor_si128(self.0, other.0) })
+    }
+
+    /// `(w0 + w1) + x^64 (w0 + w1)`, for the Karatsuba middle product.
+    #[inline(always)]
+    fn fold(self) -> Self {
+        // SAFETY: needs only SSE2, which every x86-64 CPU has.
+        Self(unsafe { _mm_xor_si128(self.0, _mm_shuffle_epi32::<0x4e>(self.0)) })
+    }
+
+    /// The low word times `x^64`; the high word is shifted out.
+    #[inline(always)]
+    fn shift_up(self) -> Self {
+        // SAFETY: needs only SSE2, which every x86-64 CPU has.
+        Self(unsafe { _mm_slli_si128::<8>(self.0) })
+    }
+
+    /// The high word moved to the low word, divided by `x^64`.
+    #[inline(always)]
+    fn shift_down(self) -> Self {
+        // SAFETY: needs only SSE2, which every x86-64 CPU has.
+        Self(unsafe { _mm_srli_si128::<8>(self.0) })
+    }
+
+    /// Carry-less product of the low words.
+    #[inline(always)]
+    fn mul_low(self, other: Self) -> Self {
+        // SAFETY: this module is compiled only with the `pclmulqdq` target
+        // feature enabled for the whole build, which declares that the CPU
+        // running it has PCLMULQDQ (the compiler may emit it anywhere).
+        Self(unsafe { _mm_clmulepi64_si128::<0x00>(self.0, other.0) })
+    }
+
+    /// Carry-less product of the high words.
+    #[inline(always)]
+    fn mul_high(self, other: Self) -> Self {
+        // SAFETY: as in `mul_low`.
+        Self(unsafe { _mm_clmulepi64_si128::<0x11>(self.0, other.0) })
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Zeroize for Lane {
+    fn zeroize(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+/// Two words `w0 + x^64 w1` in one 128-bit integer.
+#[cfg(target_arch = "aarch64")]
+#[derive(Clone, Copy)]
+struct Lane(u128);
+
+#[cfg(target_arch = "aarch64")]
+#[allow(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "truncation takes the low word of a lane"
+)]
+impl Lane {
+    #[inline(always)]
+    fn zero() -> Self {
+        Self(0)
+    }
+
+    #[inline(always)]
+    fn new(w0: u64, w1: u64) -> Self {
+        Self(u128::from(w0) | (u128::from(w1) << 64))
+    }
+
+    #[inline(always)]
+    fn words(self) -> (u64, u64) {
+        (self.0 as u64, (self.0 >> 64) as u64)
+    }
+
+    #[inline(always)]
+    fn xor(self, other: Self) -> Self {
+        Self(self.0 ^ other.0)
+    }
+
+    /// `(w0 + w1) + x^64 (w0 + w1)`, for the Karatsuba middle product.
+    #[inline(always)]
+    fn fold(self) -> Self {
+        let (w0, w1) = self.words();
+        Self::new(w0 ^ w1, w0 ^ w1)
+    }
+
+    /// The low word times `x^64`; the high word is shifted out.
+    #[inline(always)]
+    fn shift_up(self) -> Self {
+        Self(self.0 << 64)
+    }
+
+    /// The high word moved to the low word, divided by `x^64`.
+    #[inline(always)]
+    fn shift_down(self) -> Self {
+        Self(self.0 >> 64)
+    }
+
+    /// Carry-less product of the low words.
+    #[inline(always)]
+    fn mul_low(self, other: Self) -> Self {
+        Self(pmull(self.0 as u64, other.0 as u64))
+    }
+
+    /// Carry-less product of the high words.
+    #[inline(always)]
+    fn mul_high(self, other: Self) -> Self {
+        Self(pmull((self.0 >> 64) as u64, (other.0 >> 64) as u64))
+    }
+}
+
+/// Carry-less product of two words, by PMULL.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn pmull(a: u64, b: u64) -> u128 {
+    // SAFETY: this module is compiled only with the `aes` target feature
+    // enabled for the whole build, which declares that the CPU running it
+    // has FEAT_AES and FEAT_PMULL (Rust's `aes` feature covers both, and
+    // implies `neon`), the features `vmull_p64` requires.
+    unsafe { core::arch::aarch64::vmull_p64(a, b) }
+}
+
+#[cfg(target_arch = "aarch64")]
+impl Zeroize for Lane {
+    fn zeroize(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate alloc;
+    use super::{BASE_WORDS, mul};
+    use crate::karatsuba;
+    use alloc::{vec, vec::Vec};
+
+    fn next(state: &mut u64) -> u64 {
+        // xorshift64*, deterministic test data only.
+        let mut x = *state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        *state = x;
+        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    /// `a * b` bit by bit with ordinary branches, for testing only.
+    #[allow(
+        clippy::integer_division_remainder_used,
+        reason = "bit indices in a test oracle are public"
+    )]
+    fn reference(a: &[u64], b: &[u64]) -> Vec<u64> {
+        let mut out = vec![0u64; a.len() + b.len()];
+        for i in 0..64 * a.len() {
+            if (a[i / 64] >> (i % 64)) & 1 == 1 {
+                let (word, shift) = (i / 64, i % 64);
+                for (j, &w) in b.iter().enumerate() {
+                    out[word + j] ^= w << shift;
+                    if shift != 0 {
+                        out[word + j + 1] ^= w >> (64 - shift);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Random operands, operands with every bit set, and operands with only
+    /// the top or bottom bit of each word set, of `n` words each.
+    fn cases(n: usize, state: &mut u64) -> Vec<(Vec<u64>, Vec<u64>)> {
+        let random = |state: &mut u64| (0..n).map(|_| next(state)).collect::<Vec<u64>>();
+        vec![
+            (random(state), random(state)),
+            (random(state), random(state)),
+            (vec![u64::MAX; n], vec![u64::MAX; n]),
+            (vec![1 << 63; n], vec![1 << 63; n]),
+            (vec![1; n], random(state)),
+            (random(state), vec![0; n]),
+        ]
+    }
+
+    #[test]
+    fn base_case_matches_reference_and_portable() {
+        let mut state = 0x243f_6a88_85a3_08d3;
+        for n in 1..=BASE_WORDS {
+            for (a, b) in cases(n, &mut state) {
+                let want = reference(&a, &b);
+                // Dirty output: every word must be written.
+                let mut got = vec![0x5555_5555_5555_5555; 2 * n];
+                mul(&mut got, &a, &b, u64::MAX);
+                assert_eq!(got, want, "n = {n}, a = {a:x?}, b = {b:x?}");
+                if n <= karatsuba::BASE_WORDS {
+                    let mut portable = vec![0; 2 * n];
+                    karatsuba::schoolbook(&mut portable, &a, &b, u64::MAX);
+                    assert_eq!(got, portable, "n = {n}, a = {a:x?}, b = {b:x?}");
+                }
+                // A partial mask on the last word acts as if it were
+                // applied to both operands first.
+                for last in [0, 1, u64::MAX >> 1, (1 << 37) - 1] {
+                    let masked = |x: &[u64]| {
+                        let mut x = x.to_vec();
+                        x[n - 1] &= last;
+                        x
+                    };
+                    mul(&mut got, &a, &b, last);
+                    let want = reference(&masked(&a), &masked(&b));
+                    assert_eq!(got, want, "n = {n}, last = {last:#x}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn karatsuba_over_base_case_matches_reference() {
+        let mut state = 0x1319_8a2e_0370_7344;
+        let b = BASE_WORDS;
+        // Every length up to 64 words, and around one, two and four times
+        // the base case length.
+        let mut sizes: Vec<usize> = (1..=64).collect();
+        sizes.extend([2 * b - 1, 2 * b, 2 * b + 1, 4 * b - 1, 4 * b, 4 * b + 1]);
+        sizes.extend([8 * b - 1, 8 * b + 1]);
+        for &n in &sizes {
+            for (x, y) in cases(n, &mut state) {
+                let mut got = vec![u64::MAX; 2 * n];
+                let mut scratch = vec![0x5555_5555_5555_5555; karatsuba::scratch_words(n).unwrap()];
+                karatsuba::mul(&mut got, &x, &y, u64::MAX, &mut scratch);
+                assert_eq!(got, reference(&x, &y), "n = {n}");
+            }
+        }
+    }
+}

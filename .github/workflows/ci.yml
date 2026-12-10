@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Weekly, so that new advisories against dependencies are caught.
+  schedule:
+    - cron: "41 5 * * 1"
 
 permissions:
   contents: read
@@ -18,6 +21,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: rustup toolchain install
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --all-targets -- -D warnings
@@ -28,27 +33,99 @@ jobs:
         env:
           RUSTDOCFLAGS: -Dwarnings
 
+  # The carry-less multiply base case: PCLMULQDQ on x86-64, and PMULL on
+  # Apple silicon, where the aes target feature is on by default.
+  clmul:
+    name: clmul (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            rustflags: -Dwarnings -C target-feature=+pclmulqdq
+          - os: macos-latest
+            rustflags: -Dwarnings
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked --all-targets
+      - run: cargo test --locked --release --all-targets
+
   msrv:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: rustup toolchain install 1.85 --profile minimal
       - run: cargo +1.85 test --locked --all-targets
 
-  # 32-bit usize and multi-word u128 shifts.
-  i686:
+  # The lowest dependency versions Cargo.toml allows, on the MSRV.
+  minimal-versions:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install nightly-2026-08-21 1.85 --profile minimal
+      - run: cargo +nightly-2026-08-21 update -Z direct-minimal-versions
+      - run: cargo +1.85 test --locked --release --all-targets
+
+  # Advisories, licenses, sources and duplicate versions of the
+  # dependencies (deny.toml).
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-deny@0.22.3
+      - run: cargo deny --locked check
+
+  # 32-bit usize and multi-word u128 shifts.
+  i686:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: sudo apt-get update && sudo apt-get install -y gcc-multilib
       - run: rustup toolchain install
       - run: rustup target add i686-unknown-linux-gnu
       - run: cargo test --locked --release --all-targets --target i686-unknown-linux-gnu
 
+  coverage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install && rustup component add llvm-tools
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-llvm-cov@0.9.1
+      - run: cargo llvm-cov --locked --all-targets --lcov --output-path lcov.info
+      - uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          files: lcov.info
+          token: ${{ secrets.CODECOV_TOKEN }}
+          fail_ci_if_error: true
+
   no_std:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: rustup toolchain install
       - run: rustup target add thumbv7em-none-eabi
       - run: cargo build --locked --release --target thumbv7em-none-eabi
@@ -59,6 +136,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: rustup toolchain install
       - run: rustup component add llvm-tools
       - run: rustup target add thumbv7m-none-eabi riscv32i-unknown-none-elf riscv32imc-unknown-none-elf thumbv7em-none-eabi
@@ -77,6 +156,8 @@ jobs:
         target: [riscv32i-unknown-none-elf, thumbv7m-none-eabi]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: sudo apt-get update && sudo apt-get install -y qemu-system-misc qemu-system-arm
       - run: rustup toolchain install
       - run: rustup component add llvm-tools
@@ -85,20 +166,26 @@ jobs:
 
   # No branch or memory address that depends on an operand.
   memcheck:
-    name: memcheck (${{ matrix.target }})
-    runs-on: ${{ matrix.os }}
+    name: memcheck (${{ matrix.target }}${{ matrix.features && format(' {0}', matrix.features) || '' }})
+    # Pinned to Ubuntu 24.04 (Valgrind 3.22): Valgrind 3.26 on 26.04 stops
+    # with SIGILL in its 32-bit calloc, and some 26.04 runner images lack
+    # the Ubuntu package sources.
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
-          # Valgrind 3.26 (Ubuntu 26.04) stops with SIGILL in its own 32-bit
-          # calloc replacement before the harness runs; 24.04 ships 3.22.
+          # The carry-less multiply base case, legacy and VEX encodings.
+          - target: x86_64-unknown-linux-gnu
+            features: +pclmulqdq
+          - target: x86_64-unknown-linux-gnu
+            features: +avx2,+pclmulqdq
           - target: i686-unknown-linux-gnu
-            os: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # Valgrind needs the C library's symbols for the target's word size.
       - run: |
           sudo dpkg --add-architecture i386
@@ -106,16 +193,34 @@ jobs:
           sudo apt-get install -y valgrind gcc-multilib libc6-dbg libc6-dbg:i386
       - run: rustup toolchain install
       - run: rustup target add ${{ matrix.target }}
-      - run: ct/check-memcheck.sh ${{ matrix.target }}
+      - run: ct/check-memcheck.sh ${{ matrix.target }} ${{ matrix.features && 'clmul' || 'portable' }}
+        env:
+          RUSTFLAGS: -Dwarnings ${{ matrix.features && format('-C target-feature={0}', matrix.features) || '' }}
 
-  # BINSEC, through cargo-checkct, on the compiled code for Cortex-M3 and
-  # RV32I: no branch, memory address, or multiply or divide operand that
-  # depends on a secret input. The action only installs binsec (cached
+  # Every instruction of the x86-64 library with the carry-less multiply base
+  # case is on Intel's data operand independent timing list, apart from
+  # control flow. Legacy encoding only: with AVX the compiler also emits
+  # VMOVUPS, VMOVAPS and VXORPS, which are not on the list.
+  doit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - run: rustup component add llvm-tools
+      - run: ct/check-doit.sh +pclmulqdq
+
+  # BINSEC, through cargo-checkct, on the compiled code for Cortex-M3, RV32I
+  # and x86-64 with PCLMULQDQ: no branch, memory address, or multiply or
+  # divide operand that depends on a secret input. The action only installs binsec (cached
   # across runs) and cargo-checkct.
   checkct:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: rustup toolchain install
       - run: rustup target add thumbv7m-none-eabi riscv32i-unknown-none-elf
       - uses: Ledger-Donjon/cargo-checkct@85271e5ce9eab9ba895c62c8b5d4129810a635a0 # main, 2026-10-08
@@ -129,30 +234,50 @@ jobs:
           RUSTFLAGS: ""
       - run: ct/check-checkct.sh
 
-  # dudect-style timing on Apple silicon, DIT off and on. Shared runners are
-  # noisy, so this job reports and does not fail the build: trust a run only
-  # if the null control passes and the leak control is flagged. mul_acc and
+  # dudect-style timing on Apple silicon, DIT off and on. The aes target
+  # feature is on by default there, so this times the PMULL base case. Every
+  # run counts: each leak control must be flagged and every other run must
+  # pass, and an error or an inconclusive run fails the job. The harness sets
+  # DIT explicitly, off for the first pass and on for the second; a run that
+  # asks for DIT on a CPU without it (exit status 2 and exactly the harness's
+  # message) is skipped. Shared runners are noisy, so a
+  # failure here may need a rerun before it is read as a leak. mul_acc and
   # invert take fewer samples than mul to keep the job short; square and
   # square_n are fast enough for the full count.
   timing-aarch64:
     runs-on: macos-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: rustup toolchain install
       - run: cargo build --locked --release --example ct_timing
       - name: Timing
         run: |
           sysctl -n machdep.cpu.brand_string
+          failed=0
+          # run <expected exit status> <ct_timing arguments>
           run() {
-            target/release/examples/ct_timing "$@" | grep -E 'mode|max|inconclusive' || true
+            local expected=$1 out status
+            shift
+            out=$(target/release/examples/ct_timing "$@" 2>&1) && status=0 || status=$?
+            grep -E 'mode|max|inconclusive' <<<"$out" || true
+            if [ "$status" -eq 2 ] && [ "$out" = "inconclusive: DIT requested but not available on this CPU" ]; then
+              echo "skipped: no DIT on this CPU"
+            elif [ "$status" -ne "$expected" ]; then
+              echo "FAIL: exit status $status, expected $expected: ct_timing $*"
+              failed=1
+            fi
           }
           for dit in "" dit; do
             for mode in leak null zero dense sparse; do
-              run 17669 60000 "$mode" 66 - $dit
-              run 17669 6000 "mul_acc:$mode" 66 - $dit
-              run 17669 60000 "square:$mode" 66 - $dit
-              run 17669 60000 "square_n:$mode" 66 - $dit
-              run 12323 2500 "invert:$mode" 71 - $dit
+              expected=0
+              [ "$mode" = leak ] && expected=1
+              run "$expected" 17669 60000 "$mode" 66 - $dit
+              run "$expected" 17669 6000 "mul_acc:$mode" 66 - $dit
+              run "$expected" 17669 60000 "square:$mode" 66 - $dit
+              run "$expected" 17669 60000 "square_n:$mode" 66 - $dit
+              run "$expected" 12323 2500 "invert:$mode" 71 - $dit
             done
           done
+          exit "$failed"

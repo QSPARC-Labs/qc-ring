@@ -1,9 +1,9 @@
-//! Rough timing of `Ring::mul`; not a rigorous benchmark.
+//! Rough timing of `Ring::mul` and `Ring::invert`; not a rigorous benchmark.
 //!
-//! Run with `cargo run --release --example bench [r ...]`. With no arguments
-//! it times the HQC ring lengths. Prints the median of 51 runs and the
-//! scratch size in bytes. Timings are comparable only between runs on the
-//! same machine.
+//! Run with `cargo run --release --example bench [invert] [r ...]`. With no
+//! lengths it times `mul` at the HQC ring lengths, or `invert` at the BIKE
+//! ring lengths. Prints the median of 201 runs, after 20 untimed ones, and
+//! the scratch size in bytes. Timings are comparable only between runs on the same machine.
 
 #![allow(
     clippy::integer_division_remainder_used,
@@ -14,14 +14,21 @@ use qc_ring::Ring;
 use std::time::Instant;
 
 fn main() {
-    let args: Vec<usize> = std::env::args()
-        .skip(1)
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let invert = args.first().is_some_and(|a| a == "invert");
+    if invert {
+        args.remove(0);
+    }
+    let lengths: Vec<usize> = args
+        .iter()
         .map(|a| a.parse().expect("r must be a positive integer"))
         .collect();
-    let rs = if args.is_empty() {
-        vec![17669, 35851, 57637]
+    let rs = if !lengths.is_empty() {
+        lengths
+    } else if invert {
+        vec![12323, 24659, 40973]
     } else {
-        args
+        vec![17669, 35851, 57637]
     };
 
     for r in rs {
@@ -37,21 +44,34 @@ fn main() {
         let a: Vec<u64> = (0..w).map(|_| next()).collect();
         let b: Vec<u64> = (0..w).map(|_| next()).collect();
         let mut out = vec![0u64; w];
-        let mut scratch = vec![0u64; ring.scratch_words()];
+        let scratch_words = if invert {
+            ring.invert_scratch_words()
+        } else {
+            ring.scratch_words()
+        };
+        let mut scratch = vec![0u64; scratch_words];
 
-        let runs = 51;
+        let (warm_up, runs) = (20, 201);
         let mut times = Vec::with_capacity(runs);
-        for _ in 0..runs {
+        for i in 0..warm_up + runs {
             let start = Instant::now();
-            ring.mul(&mut out, &a, &b, &mut scratch)
-                .expect("lengths match");
-            times.push(start.elapsed());
+            if invert {
+                let invertible = ring.invert(&mut out, &a, &mut scratch);
+                core::hint::black_box(invertible.expect("lengths match"));
+            } else {
+                ring.mul(&mut out, &a, &b, &mut scratch)
+                    .expect("lengths match");
+            }
+            let elapsed = start.elapsed();
             core::hint::black_box(&out);
+            if i >= warm_up {
+                times.push(elapsed);
+            }
         }
         times.sort();
         println!(
             "r = {r:>6}  words = {w:>4}  scratch = {:>6} bytes  median = {:?}",
-            ring.scratch_words() * 8,
+            scratch_words * 8,
             times[runs / 2]
         );
     }
