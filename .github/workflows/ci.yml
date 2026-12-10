@@ -33,6 +33,30 @@ jobs:
         env:
           RUSTDOCFLAGS: -Dwarnings
 
+  # The carry-less multiply base case: PCLMULQDQ on x86-64, and PMULL on
+  # Apple silicon, where the aes target feature is on by default.
+  clmul:
+    name: clmul (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            rustflags: -Dwarnings -C target-feature=+pclmulqdq
+          - os: macos-latest
+            rustflags: -Dwarnings
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked --all-targets
+      - run: cargo test --locked --release --all-targets
+
   msrv:
     runs-on: ubuntu-latest
     steps:
@@ -142,7 +166,7 @@ jobs:
 
   # No branch or memory address that depends on an operand.
   memcheck:
-    name: memcheck (${{ matrix.target }})
+    name: memcheck (${{ matrix.target }} ${{ matrix.features }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -150,6 +174,13 @@ jobs:
         include:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
+          # The carry-less multiply base case, legacy and VEX encodings.
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            features: +pclmulqdq
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            features: +avx2,+pclmulqdq
           # Valgrind 3.26 (Ubuntu 26.04) stops with SIGILL in its own 32-bit
           # calloc replacement before the harness runs; 24.04 ships 3.22.
           - target: i686-unknown-linux-gnu
@@ -165,11 +196,27 @@ jobs:
           sudo apt-get install -y valgrind gcc-multilib libc6-dbg libc6-dbg:i386
       - run: rustup toolchain install
       - run: rustup target add ${{ matrix.target }}
-      - run: ct/check-memcheck.sh ${{ matrix.target }}
+      - run: ct/check-memcheck.sh ${{ matrix.target }} ${{ matrix.features && 'clmul' || 'portable' }}
+        env:
+          RUSTFLAGS: -Dwarnings ${{ matrix.features && format('-C target-feature={0}', matrix.features) || '' }}
 
-  # BINSEC, through cargo-checkct, on the compiled code for Cortex-M3 and
-  # RV32I: no branch, memory address, or multiply or divide operand that
-  # depends on a secret input. The action only installs binsec (cached
+  # Every instruction of the x86-64 library with the carry-less multiply base
+  # case is on Intel's data operand independent timing list, apart from
+  # control flow. Legacy encoding only: with AVX the compiler also emits
+  # VMOVUPS, VMOVAPS and VXORPS, which are not on the list.
+  doit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - run: rustup component add llvm-tools
+      - run: ct/check-doit.sh +pclmulqdq
+
+  # BINSEC, through cargo-checkct, on the compiled code for Cortex-M3, RV32I
+  # and x86-64 with PCLMULQDQ: no branch, memory address, or multiply or
+  # divide operand that depends on a secret input. The action only installs binsec (cached
   # across runs) and cargo-checkct.
   checkct:
     runs-on: ubuntu-24.04
@@ -190,7 +237,8 @@ jobs:
           RUSTFLAGS: ""
       - run: ct/check-checkct.sh
 
-  # dudect-style timing on Apple silicon, DIT off and on. Every
+  # dudect-style timing on Apple silicon, DIT off and on. The aes target
+  # feature is on by default there, so this times the PMULL base case. Every
   # run counts: each leak control must be flagged and every other run must
   # pass, and an error or an inconclusive run fails the job. The harness sets
   # DIT explicitly, off for the first pass and on for the second; a run that

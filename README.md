@@ -16,7 +16,9 @@ behind quasi-cyclic code-based cryptography such as HQC and BIKE.
 - Multiply (`mul`, `mul_acc`), square (`square`, `square_n`), invert
   (`invert`, for BIKE-style `r`), and convert to and from bytes, for any
   `r >= 1` whose buffers fit in memory.
-- `no_std`, no allocation, no `unsafe`.
+- `no_std`, no allocation. No `unsafe` outside the carry-less multiply base
+  case, which is built only when the target enables PCLMULQDQ (x86-64) or
+  PMULL (AArch64).
 - Coefficient `x^i` is bit `i % 64` of word `i / 64`. Padding bits above
   `x^(r-1)` are ignored on input and cleared on output.
 - Checked against a naive reference for every `r` up to 300, against
@@ -45,13 +47,14 @@ generation.
 This crate has not been independently audited. **USE AT YOUR OWN RISK!**
 
 It is designed to run in time independent of operand values, with no
-multiply or divide instructions. Valgrind Memcheck finds no operand-dependent
-branch or memory access on x86-64 and i686, BINSEC finds none in the
-compiled code for Cortex-M3 and RV32I, and timing tests on x86-64 detect no
-leak. An earlier version timed an all-zero operand differently
-from a random one on one AArch64 CPU, with the cause unresolved. See the
-crate documentation for what has and has not been checked before using it
-on secret data, and [SECURITY.md](SECURITY.md) for how to report a
+integer multiply or divide instructions. Valgrind Memcheck finds no
+operand-dependent branch or memory access on x86-64 and i686, BINSEC finds
+none in the compiled code for Cortex-M3, RV32I and x86-64, and timing tests
+on one x86-64 CPU (2026-12-10) detect no leak. Version 0.1.0 timed an
+all-zero operand differently from a random one on one AArch64 CPU; the
+cause is unresolved and that result has not been retested. See the crate
+documentation for what has and has not been checked before using it on
+secret data, and [SECURITY.md](SECURITY.md) for how to report a
 vulnerability.
 
 ## Minimum Supported Rust Version

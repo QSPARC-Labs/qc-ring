@@ -7,19 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 ### Added
+- A base case on the carry-less multiply instruction, used when the build
+  enables it: PCLMULQDQ on x86-64 (`-C target-feature=+pclmulqdq` or a
+  `-C target-cpu` that has it) and PMULL on AArch64 (the `aes` target
+  feature, on by default for `aarch64-apple-darwin`). On x86-64, `mul` is
+  about 31 to 39 times faster and `invert` 12 to 17 times. This base case
+  is the crate's only `unsafe` code.
 - HQC and BIKE examples in the crate docs.
 
 ### Changed
 - `Ring::mul` and `Ring::mul_acc` need about 55% less scratch: 26.7 KB
   instead of 58.1 KB at r = 57637 on 32-bit targets ([#8]).
   `Ring::invert_scratch_words` shrinks by the same amount.
+- With the carry-less multiply, scratch is about `3 * words()`.
 - `Ring::new` checks that the scratch of `Ring::invert`, now the largest
   buffer, fits in a slice.
 
 ### Security
+- Check the x86-64 PCLMULQDQ base case with Memcheck and BINSEC, and check
+  that the x86-64 library uses only instructions on Intel's data operand
+  independent timing list (`ct/check-doit.sh`).
+- Time every operation for the portable and PCLMULQDQ builds on x86-64,
+  with and without cache eviction: no leak detected, and every control
+  behaved as expected (see the crate documentation).
 - The timing harness stages inputs the same way for both classes and sets
-  DIT explicitly on AArch64. The CI timing check fails when a leak control
-  is not flagged or another run does not pass.
+  DIT explicitly on AArch64. The Memcheck, BINSEC and CI timing checks
+  fail when the expected base case, entry points or controls are missing.
 
 ## 0.1.1 (2026-12-10)
 ### Added

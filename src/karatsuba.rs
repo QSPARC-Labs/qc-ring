@@ -17,10 +17,26 @@ use zeroize::Zeroize;
 ///   RV32I. On Cortex-M3, 4 retired 2 to 6% fewer than 3 but added about
 ///   2 KB of code.
 #[cfg(target_pointer_width = "64")]
-const BASE_WORDS: usize = 8;
+pub(crate) const BASE_WORDS: usize = 8;
 #[cfg(not(target_pointer_width = "64"))]
-const BASE_WORDS: usize = 3;
+pub(crate) const BASE_WORDS: usize = 3;
 const _: () = assert!(BASE_WORDS >= 1 && BASE_WORDS <= 8);
+
+/// Operand length, in 64-bit words, at or below which [`mul`] stops
+/// recursing: the length of the carry-less multiply base case
+/// ([`crate::clmul`]) in builds that have it, [`BASE_WORDS`] otherwise.
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+    all(target_arch = "aarch64", target_feature = "aes")
+))]
+const LEAF_WORDS: usize = crate::clmul::BASE_WORDS;
+#[cfg(not(any(
+    all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+    all(target_arch = "aarch64", target_feature = "aes")
+)))]
+const LEAF_WORDS: usize = BASE_WORDS;
+// The portable base case is never reached above `LEAF_WORDS`.
+const _: () = assert!(LEAF_WORDS >= BASE_WORDS);
 
 /// Scratch words [`mul`] needs for `n`-word operands, or `None` on overflow.
 ///
@@ -32,7 +48,7 @@ const _: () = assert!(BASE_WORDS >= 1 && BASE_WORDS <= 8);
 pub(crate) const fn scratch_words(n: usize) -> Option<usize> {
     let mut n = n;
     let mut total: usize = 0;
-    while n > BASE_WORDS {
+    while n > LEAF_WORDS {
         let l = n.div_ceil(2);
         let Some(level) = l.checked_mul(2) else {
             return None;
@@ -44,6 +60,31 @@ pub(crate) const fn scratch_words(n: usize) -> Option<usize> {
         n = l;
     }
     Some(total)
+}
+
+/// Scratch words [`mul_pieces`] needs for `n`-word operands, or `None` on
+/// overflow.
+///
+/// At or below [`LEAF_WORDS`], the `2n`-word product. Above it, `4l` words
+/// with `l = ceil(n / 2)`, for the middle product and for one half product
+/// at a time, and the scratch of [`mul`] on `l` words.
+#[cfg(any(
+    test,
+    all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+    all(target_arch = "aarch64", target_feature = "aes")
+))]
+pub(crate) const fn pieces_scratch_words(n: usize) -> Option<usize> {
+    if n <= LEAF_WORDS {
+        return n.checked_mul(2);
+    }
+    let l = n.div_ceil(2);
+    let Some(level) = l.checked_mul(4) else {
+        return None;
+    };
+    let Some(below) = scratch_words(l) else {
+        return None;
+    };
+    level.checked_add(below)
 }
 
 /// Writes the full product `a * b` into `out`, overwriting it.
@@ -60,6 +101,16 @@ pub(crate) fn mul(out: &mut [u64], a: &[u64], b: &[u64], last: u64, scratch: &mu
     debug_assert_eq!(b.len(), n);
     debug_assert_eq!(out.len(), 2 * n);
 
+    #[cfg(any(
+        all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+        all(target_arch = "aarch64", target_feature = "aes")
+    ))]
+    {
+        if n <= LEAF_WORDS {
+            crate::clmul::mul(out, a, b, last);
+            return;
+        }
+    }
     if n <= BASE_WORDS {
         schoolbook(out, a, b, last);
         return;
@@ -96,6 +147,71 @@ pub(crate) fn mul(out: &mut [u64], a: &[u64], b: &[u64], last: u64, scratch: &mu
     xor_into(&mut out[l..l + len], &t[..len]);
 }
 
+/// Passes the full product `a * b` to `add` in pieces: `add(offset, piece)`
+/// must add `x^(64 offset) piece` to the result. The pieces sum to the
+/// product, and each lies within its `2n` words.
+///
+/// Contract as for [`mul`], with `scratch.len() >= pieces_scratch_words(n)`
+/// in place of `out`. This is the top level of the product in builds with
+/// the carry-less multiply, as `toom::mul_pieces` is in the others: it keeps its three products in scratch only until they are
+/// added, so the full product never has to be stored.
+#[cfg(any(
+    test,
+    all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+    all(target_arch = "aarch64", target_feature = "aes")
+))]
+pub(crate) fn mul_pieces(
+    a: &[u64],
+    b: &[u64],
+    last: u64,
+    scratch: &mut [u64],
+    mut add: impl FnMut(usize, &[u64]),
+) {
+    let n = a.len();
+    debug_assert_eq!(b.len(), n);
+
+    if n <= LEAF_WORDS {
+        let (product, rest) = scratch.split_at_mut(2 * n);
+        mul(product, a, b, last, rest);
+        add(0, product);
+        return;
+    }
+
+    // The split of `mul`.
+    let l = n.div_ceil(2);
+    let m = n - l;
+    let (a0, a1) = a.split_at(l);
+    let (b0, b1) = b.split_at(l);
+
+    // The middle product t = (a0 + a1)(b0 + b1), with the sums in the space
+    // of the half products.
+    let (t, rest) = scratch.split_at_mut(2 * l);
+    let (p, rest) = rest.split_at_mut(2 * l);
+    {
+        let (sa, sb) = p.split_at_mut(l);
+        add_halves(sa, a0, a1, last);
+        add_halves(sb, b0, b1, last);
+        mul(t, sa, sb, u64::MAX, rest);
+    }
+
+    // The product is p0 + y (t + p0 + p2) + y^2 p2, with y = x^(64 l),
+    // p0 = a0 b0 and p2 = a1 b1. Words l to 3l of it collect in `t`, and
+    // the words below and above are added as they are known, so each word
+    // of the product reaches `add` once. p0 and p2 are formed in turn in
+    // `p`.
+    mul(p, a0, b0, u64::MAX, rest);
+    xor_into(t, p);
+    xor_into(t, &p[l..]);
+    add(0, &p[..l]);
+    // p2 has 2m >= l words, since m >= l - 1 and l >= 2.
+    let p = &mut p[..2 * m];
+    mul(p, a1, b1, last, rest);
+    xor_into(t, p);
+    xor_into(&mut t[l..], p);
+    add(3 * l, &p[l..]);
+    add(l, t);
+}
+
 /// Sets `s = x0 + x1`, where `x1` may be shorter and its last word is read
 /// through the mask `last`.
 fn add_halves(s: &mut [u64], x0: &[u64], x1: &[u64], last: u64) {
@@ -109,7 +225,7 @@ fn add_halves(s: &mut [u64], x0: &[u64], x1: &[u64], last: u64) {
 /// Writes `a * b` into `out` for operands of `n <= BASE_WORDS` words,
 /// dispatching on the public length `n` so that each size gets fixed-size,
 /// unrolled code. The last word of each operand is read through `last`.
-fn schoolbook(out: &mut [u64], a: &[u64], b: &[u64], last: u64) {
+pub(crate) fn schoolbook(out: &mut [u64], a: &[u64], b: &[u64], last: u64) {
     match a.len() {
         1 => schoolbook_n::<1>(out, a, b, last),
         2 => schoolbook_n::<2>(out, a, b, last),
@@ -330,7 +446,9 @@ fn xor_into(dst: &mut [u64], src: &[u64]) {
 #[cfg(test)]
 mod tests {
     extern crate alloc;
-    use super::{BASE_WORDS, mul, schoolbook, scratch_words};
+    use super::{
+        BASE_WORDS, LEAF_WORDS, mul, mul_pieces, pieces_scratch_words, schoolbook, scratch_words,
+    };
     use alloc::{vec, vec::Vec};
 
     fn next(state: &mut u64) -> u64 {
@@ -464,12 +582,17 @@ mod tests {
         assert_eq!(got, [5, 0]);
     }
 
+    /// The base case boundaries, odd splits, and the HQC word counts.
+    fn sizes() -> Vec<usize> {
+        let mut sizes = vec![1, 2, 7, 8, 9, 15, 16, 17, 19, 20, 21, 33];
+        sizes.extend([39, 40, 41, 100, 193, 277, 561, 901]);
+        sizes
+    }
+
     #[test]
     fn karatsuba_matches_reference() {
         let mut state = 0x9e37_79b9_7f4a_7c15;
-        // Base-case boundary, odd splits, and the HQC word counts.
-        let sizes = [1, 2, 7, 8, 9, 15, 16, 17, 33, 100, 277, 561, 901];
-        for &n in &sizes {
+        for n in sizes() {
             let a: Vec<u64> = (0..n).map(|_| next(&mut state)).collect();
             let b: Vec<u64> = (0..n).map(|_| next(&mut state)).collect();
             // Dirty output and scratch: mul must not depend on prior contents.
@@ -493,9 +616,56 @@ mod tests {
     }
 
     #[test]
+    fn pieces_sum_to_the_product() {
+        let mut state = 0x3c6e_f372_fe94_f82b;
+        for n in sizes() {
+            let a: Vec<u64> = (0..n).map(|_| next(&mut state)).collect();
+            let b: Vec<u64> = (0..n).map(|_| next(&mut state)).collect();
+            for last in [u64::MAX, 0, (1 << 37) - 1] {
+                let mut got = vec![0u64; 2 * n];
+                let mut scratch = vec![u64::MAX; pieces_scratch_words(n).unwrap()];
+                mul_pieces(&a, &b, last, &mut scratch, |offset, piece| {
+                    assert!(offset + piece.len() <= 2 * n, "piece within the product");
+                    for (g, p) in got[offset..].iter_mut().zip(piece) {
+                        *g ^= p;
+                    }
+                });
+                let masked = |x: &[u64]| {
+                    let mut x = x.to_vec();
+                    x[n - 1] &= last;
+                    x
+                };
+                let want = reference(&masked(&a), &masked(&b));
+                assert_eq!(got, want, "n = {n}, last = {last:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn pieces_scratch_words_covers_the_levels() {
+        for n in 0..=LEAF_WORDS {
+            assert_eq!(pieces_scratch_words(n), Some(2 * n), "n = {n}");
+        }
+        for n in LEAF_WORDS + 1..4000 {
+            let l = n.div_ceil(2);
+            let want = 4 * l + scratch_words(l).unwrap();
+            assert_eq!(pieces_scratch_words(n), Some(want), "n = {n}");
+        }
+        // Scratch grows with length, so the half products on m <= l words
+        // fit in the scratch of l words.
+        for n in 1..4000 {
+            assert!(scratch_words(n - 1) <= scratch_words(n), "n = {n}");
+        }
+        assert_eq!(pieces_scratch_words(usize::MAX), None);
+    }
+
+    #[test]
     fn scratch_words_counts_levels() {
-        assert_eq!(scratch_words(BASE_WORDS), Some(0));
-        if BASE_WORDS == 8 {
+        assert_eq!(scratch_words(LEAF_WORDS), Some(0));
+        if LEAF_WORDS == 20 {
+            // 33 -> 17.
+            assert_eq!(scratch_words(33), Some(2 * 17));
+        } else if LEAF_WORDS == 8 {
             // 33 -> 17 -> 9 -> 5.
             assert_eq!(scratch_words(33), Some(2 * (17 + 9 + 5)));
         } else {

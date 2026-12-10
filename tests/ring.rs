@@ -202,12 +202,15 @@ fn dirty_output_and_oversized_scratch() {
 
 #[test]
 fn matches_naive_around_every_threshold_with_dirty_buffers() {
-    // Word counts at and around the base cases (3 and 8 words), the Toom-3
-    // threshold (28 words) and the second Toom-3 level (from 79 words), each
-    // with a partial and a whole last word.
+    // Word counts at and around the base cases (3 and 8 words, and 20 with
+    // the carry-less multiply), the Toom-3 threshold (28 words), the second
+    // Toom-3 level (from 79 words), and the second Karatsuba level above the
+    // carry-less base case (from 41 words), each with a partial and a whole
+    // last word.
     let mut state = 0x0f1e_2d3c_4b5a_6978;
     for w in [
-        2, 3, 4, 7, 8, 9, 16, 17, 27, 28, 29, 30, 55, 56, 78, 79, 80, 81, 82, 83, 85,
+        2, 3, 4, 7, 8, 9, 16, 17, 19, 20, 21, 27, 28, 29, 30, 40, 41, 42, 55, 56, 78, 79, 80, 81,
+        82, 83, 85,
     ] {
         for r in [64 * (w - 1) + 1, 64 * w - 7, 64 * w] {
             let ring = Ring::new(r).unwrap();

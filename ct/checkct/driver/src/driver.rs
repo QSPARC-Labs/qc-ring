@@ -13,7 +13,8 @@ use qc_ring::{Error, Ring};
 /// and is supported by `invert`: it is prime and 2 generates the group mod
 /// 83. Its two words go straight to the base case, so the Karatsuba
 /// recursion is checked at `r = 17669` (HQC-128), whose 277 words take
-/// seven levels with uneven halves.
+/// seven levels with uneven halves (four on x86-64, where the base case is
+/// the carry-less multiply on up to 20 words).
 const RING: Ring = new_ring(83);
 const W: usize = RING.words();
 const RING_HQC: Ring = new_ring(17669);

@@ -162,14 +162,68 @@
 //! These are instruction counts, not cycles: QEMU does not model the
 //! pipeline or memory of a real core.
 //!
+//! ## Carry-less multiply
+//!
+//! When the build enables a carry-less multiply instruction, the base case
+//! uses it instead, on up to 20 words, and the product is Karatsuba alone:
+//! Toom-3 over this base case was slower at every length measured. The top
+//! Karatsuba level then reduces its three partial products into `out` as
+//! they are known, as the top Toom-3 level does, and operand padding is
+//! masked as it is read, down to the base case. The choice is made at
+//! compile time from the target features:
+//!
+//! - x86-64: PCLMULQDQ, with `-C target-feature=+pclmulqdq` or a
+//!   `-C target-cpu` that has it, such as `native` on most CPUs since 2010.
+//! - AArch64: PMULL, with the `aes` target feature, which Rust's
+//!   `aarch64-apple-darwin` target enables by default.
+//!
+//! There is no runtime detection: a build without the feature uses the
+//! portable base case on every CPU. The base case splits the operands into
+//! lanes of two words and multiplies each pair of lanes with three
+//! carry-less multiplies (one Karatsuba step). Its `unsafe` blocks only call
+//! `core::arch` intrinsics on values.
+//!
+//! Median time per call on x86-64 (Intel Core Ultra 5 238V, Rust 1.100.1,
+//! one core pinned, 2026-12-10), from `examples/bench.rs`
+//! (`taskset -c 2 cargo run --release --example bench -- [invert] r...`,
+//! with `RUSTFLAGS="-C target-feature=+pclmulqdq"` for the second column);
+//! medians of repeated runs differed by up to 4%:
+//!
+//! | `r` | `mul`, portable | `mul`, PCLMULQDQ |
+//! |---|---|---|
+//! | 12323 | 149 us | 4.0 us |
+//! | 17669 | 252 us | 7.1 us |
+//! | 24659 | 464 us | 11.9 us |
+//! | 35851 | 728 us | 23.5 us |
+//! | 40973 | 925 us | 27.7 us |
+//! | 57637 | 1.48 ms | 48.0 us |
+//!
+//! `invert` takes 0.24, 0.59 and 1.17 ms at r = 12323, 24659 and 40973 with
+//! PCLMULQDQ, against 2.77, 9.41 and 19.4 ms without; most of what remains
+//! is `square_n`.
+//!
 //! # Constant time
 //!
 //! The sequence of operations is designed to depend only on `r`, never on
 //! operand values: no branches, early exits, or memory indices derived from
-//! operands, and no multiply or divide instructions, whose timing depends on
-//! their operands on some cores (such as Cortex-M3 and RV32I). Every mask
-//! passes through [`core::hint::black_box`], so the optimizer cannot turn it
-//! back into a branch. What has been checked (Rust 1.100.1, release):
+//! operands, and no integer multiply or divide instructions, whose timing
+//! depends on their operands on some cores (such as Cortex-M3 and RV32I).
+//! The bit masks of the portable base cases and the result mask of
+//! [`Ring::invert`] pass through [`core::hint::black_box`], which keeps the
+//! optimizer from seeing their values. That is best effort, so the compiled
+//! code is checked as listed below.
+//!
+//! No instruction is guaranteed to take data-independent time unless the
+//! CPU vendor says so. Intel lists the instructions whose timing it
+//! guarantees not to depend on their data operands (data operand
+//! independent timing, DOIT); PCLMULQDQ is on the list. On CPUs
+//! that enumerate the DOITM control (Ice Lake and later cores), the
+//! guarantee holds only while the operating system has set DOITM (bit 0 of
+//! MSR `IA32_UARCH_MISC_CTL`); earlier cores behave as if it were set. Arm
+//! makes the same guarantee for PMULL, EOR and its other listed
+//! instructions only while `PSTATE.DIT` is set. This crate sets neither:
+//! that is up to the operating system or the caller. What has been checked
+//! (Rust 1.100.1, release):
 //!
 //! - **Instructions** (`ct/check-instructions.sh`): the library for
 //!   `thumbv7m-none-eabi`, `thumbv7em-none-eabi`, `riscv32i-unknown-none-elf`
@@ -180,18 +234,29 @@
 //!   `x86_64-unknown-linux-gnu` and `i686-unknown-linux-gnu` (which runs
 //!   the 32-bit base case): with both
 //!   operands marked secret, no branch, conditional move or memory address
-//!   depends on them, for `r` from 1 to 17669 with dense, all-zero and
-//!   sparse operands. A planted early exit on a zero word was reported on
+//!   depends on them, for `r` = 1, 63, 64, 65, 127, 1000, 4096 and 17669
+//!   with dense, all-zero and sparse operands. A planted early exit on a zero word was reported on
 //!   both targets. The other operations, with every element input
 //!   secret, were checked at `r` = 83, 4096 and 12323 (`invert` at 83 and
-//!   12323); a planted branch in `square_n` was reported.
+//!   12323); a planted branch in `square_n` was reported. The same holds on
+//!   x86-64 with the PCLMULQDQ base case, in its SSE and VEX encodings
+//!   (`+pclmulqdq` and `+avx2,+pclmulqdq`); a planted branch on an operand
+//!   word in that base case was reported.
 //! - **BINSEC** (`ct/check-checkct.sh`, through cargo-checkct), on the
-//!   compiled code for `thumbv7m-none-eabi` and `riscv32i-unknown-none-elf`:
-//!   with every element input secret, no branch, memory address, or
-//!   multiply or divide operand depends on them, for `mul`, `mul_acc`,
-//!   `square`, `square_n` and `invert` at `r = 83` and `mul` at
-//!   `r = 17669`. Planted branches in `square` and in the Karatsuba
-//!   recursion, and a planted multiply, were reported on both targets.
+//!   compiled code for `thumbv7m-none-eabi`, `riscv32i-unknown-none-elf`
+//!   and `x86_64-unknown-linux-gnu` with PCLMULQDQ: with every element
+//!   input secret, no branch, memory address, or multiply or divide operand
+//!   depends on them, for `mul`, `mul_acc`, `square`, `square_n` and
+//!   `invert` at `r = 83` and `mul` at `r = 17669`. Planted branches in
+//!   `square` and in the Karatsuba recursion, and a planted multiply, were
+//!   reported on both 32-bit targets, and a planted branch in the
+//!   PCLMULQDQ base case on x86-64.
+//! - **Intel's DOIT list** (`ct/check-doit.sh`): every instruction of the
+//!   x86-64 library built with `+pclmulqdq` is on the list, apart from
+//!   jumps, calls and returns, which the checks above cover. Built with AVX
+//!   (`+avx2` or `-C target-cpu=native`), the compiler also moves and
+//!   zeroes data with VMOVUPS, VMOVAPS and VXORPS, which are not on the
+//!   list, though their SSE forms are.
 //! - **Bare metal under QEMU** (`ct/check-qemu.sh`), on
 //!   `riscv32i-unknown-none-elf` and `thumbv7m-none-eabi`: the product is
 //!   checked on the target, and instructions per call are reported.
@@ -200,32 +265,31 @@
 //!   counters or bounds. This was a pattern review of the compiler output,
 //!   not a proof. Another compiler version may differ. To repeat it, run
 //!   `cargo rustc --release --lib --target <target> -- --emit asm`.
-//! - **Timing, dudect-style** (`examples/ct_timing.rs`), of [`Ring::mul`],
-//!   `r = 17669`, 60,000
-//!   samples per run. The harness has two controls: `leak` (a multiply that
-//!   skips an all-zero operand, which must be flagged) and `null` (the same
-//!   input in both classes, which must not be).
-//!   - x86-64 (Intel Core Ultra 5 238V): `leak` max |t| 41,046 (flagged),
-//!     `null` 1.11; fixed all-zero, dense and sparse `b` against random `b`
-//!     gave 1.44, 2.23 and 1.22, and all-zero with the caches evicted before
-//!     each call 1.23. No leak detected.
-//!   - The same modes and controls, on the same CPU, for [`Ring::mul_acc`]
-//!     (60,000 samples), [`Ring::square`] and [`Ring::square_n`] (200,000)
-//!     at `r = 17669`, and [`Ring::invert`] (10,000) at `r = 12323` with
-//!     odd-weight inputs: every `leak` control was flagged, and no other run
-//!     reached |t| 4.5 (largest 4.18, for `square` with all-zero input,
-//!     then 1.38 and 1.98 on reruns).
-//!   - AArch64: the `timing-aarch64` CI job runs every operation and mode
-//!     on a GitHub macOS runner, with DIT off and on. Results from a shared
-//!     virtual machine are weak evidence either way. An earlier version of this
-//!     crate, with a different base case, showed all-zero `b` against random
-//!     `b` at |t| 7.35 and 8.05 on one Apple CPU with DIT off, before the
-//!     mask barrier and the controls were added; the same version on the CI
-//!     runner showed no leak with DIT off or on. The cause of the first
-//!     result is unresolved. One candidate is the CPU's data-memory-dependent
-//!     prefetcher, which reacts to operand words that look like pointers
-//!     (random words can, zero words cannot) and which DIT turns off on
-//!     recent Apple CPUs.
+//! - **Timing, dudect-style** (`examples/ct_timing.rs`), 2026-12-10, on an
+//!   Intel Core Ultra 5 238V (x86-64), one core pinned, Rust 1.100.1, for
+//!   the portable and `+pclmulqdq` builds, each with and without a 4 MB
+//!   cache eviction before every call. Inputs are staged in batches, the
+//!   same way for both classes. [`Ring::mul`], [`Ring::mul_acc`],
+//!   [`Ring::square`] and [`Ring::square_n`] were timed at `r = 17669` with
+//!   60,000 samples, and [`Ring::invert`] at `r = 12323` with 4,000. The
+//!   harness has two controls: `leak` (an operation that skips an all-zero
+//!   input, which must be flagged) and `null` (the same input in both
+//!   classes, which must not be).
+//!   - Every `leak` control was flagged (|t| 1,494 to 10,933 over 8 runs),
+//!     and the `null` controls stayed below |t| 2.22.
+//!   - All-zero, dense and sparse inputs for `mul`, dense for `mul_acc`,
+//!     `square` and `square_n`, and sparse of weight 71 for `invert`: no
+//!     leak detected in 32 runs, largest |t| 2.34. A cold-cache flag that
+//!     the earlier harness gave for the `+pclmulqdq` build does not appear
+//!     with the current one. Whether DOITM was set was not checked (reading
+//!     the MSR needs root).
+//!   - AArch64: the evidence is the `timing-aarch64` CI job, which runs
+//!     every operation and mode on a GitHub macOS runner (the PMULL base
+//!     case) with DIT off and on; it has not yet been rerun on this code.
+//!     Results from a shared virtual machine are weak evidence either way.
+//!     Version 0.1.0 timed an all-zero `b` differently from a random `b`
+//!     (|t| 7.35 and 8.05) on one Apple CPU with DIT off. That run predates
+//!     the staging fix and has not been retested; its cause is unresolved.
 //!
 //! The secrets of HQC and BIKE are sparse, so most of their words are zero.
 //! On AArch64, set DIT before multiplying secret operands where the CPU
@@ -237,13 +301,53 @@
 //! Prototype. No independent review. Not for production use.
 
 #![no_std]
-#![forbid(unsafe_code)]
+// `forbid` cannot be relaxed by the `allow(unsafe_code)` of the `clmul`
+// module, so builds that compile that module use `deny`; every other build
+// keeps `forbid`.
+#![cfg_attr(
+    not(any(
+        all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+        all(target_arch = "aarch64", target_feature = "aes")
+    )),
+    forbid(unsafe_code)
+)]
+#![cfg_attr(
+    any(
+        all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+        all(target_arch = "aarch64", target_feature = "aes")
+    ),
+    deny(unsafe_code)
+)]
 
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+    all(target_arch = "aarch64", target_feature = "aes")
+))]
+mod clmul;
 mod karatsuba;
 mod power;
+// Not used by the product in builds with the carry-less multiply.
+#[cfg(any(
+    test,
+    not(any(
+        all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+        all(target_arch = "aarch64", target_feature = "aes")
+    ))
+))]
 mod toom;
 
-// The top level of the product.
+// The top level of the product. With the carry-less multiply as the base
+// case (module `clmul`), the product is Karatsuba alone: Toom-3 over it was
+// slower at every length measured.
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+    all(target_arch = "aarch64", target_feature = "aes")
+))]
+use karatsuba::{mul_pieces, pieces_scratch_words};
+#[cfg(not(any(
+    all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+    all(target_arch = "aarch64", target_feature = "aes")
+)))]
 use toom::{mul_pieces, pieces_scratch_words};
 
 use core::fmt;
@@ -409,6 +513,12 @@ impl Ring {
     /// `4.1 * words()`: `8/3 * words()` for the partial products of the top
     /// Toom-3 level and about `words()` for the levels below. Below 28 words,
     /// the full product of `2 * words()` and the scratch of Karatsuba.
+    ///
+    /// Builds with the carry-less multiply (see the crate documentation) need
+    /// less: about `3 * words()`, `2 * words()` for the partial products of
+    /// the top Karatsuba level and about `words()` for the levels below, and
+    /// `2 * words()` up to 20 words. Size buffers from this function, not
+    /// from a number computed for another build.
     #[must_use]
     pub const fn scratch_words(&self) -> usize {
         self.scratch
@@ -424,8 +534,8 @@ impl Ring {
     /// hold operand-derived intermediates; on `Ok` they are all zero again.
     /// Words past that prefix are not touched. The base case also keeps
     /// operand-derived words on the stack, which it zeroes before returning:
-    /// about 720 bytes on 64-bit targets, and less on 32-bit targets. Wiping
-    /// `a`, `b` and `out` is up to the caller, and copies
+    /// about 720 bytes on 64-bit targets, 640 with the carry-less multiply,
+    /// and less on 32-bit targets. Wiping `a`, `b` and `out` is up to the caller, and copies
     /// the compiler keeps in registers or spills to the stack are not
     /// covered.
     ///
