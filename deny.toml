@@ -1,0 +1,18 @@
+# cargo-deny configuration: https://embarkstudios.github.io/cargo-deny/
+
+[advisories]
+# Unmaintained and yanked crates fail the check, not only vulnerabilities.
+unmaintained = "all"
+yanked = "deny"
+
+[licenses]
+allow = ["Apache-2.0", "MIT"]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

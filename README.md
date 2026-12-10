@@ -2,6 +2,8 @@
 
 [![crate][crate-image]][crate-link]
 [![Docs][docs-image]][docs-link]
+[![Coverage][coverage-image]][coverage-link]
+[![OpenSSF Scorecard][scorecard-image]][scorecard-link]
 ![Rust Version][rustc-image]
 ![Status][status-image]
 ![Apache2/MIT licensed][license-image]
@@ -75,6 +77,10 @@ conditions.
 [crate-link]: https://crates.io/crates/qc-ring
 [docs-image]: https://docs.rs/qc-ring/badge.svg
 [docs-link]: https://docs.rs/qc-ring/
+[coverage-image]: https://codecov.io/gh/QSPARC-Labs/qc-ring/graph/badge.svg
+[coverage-link]: https://codecov.io/gh/QSPARC-Labs/qc-ring
+[scorecard-image]: https://api.scorecard.dev/projects/github.com/QSPARC-Labs/qc-ring/badge
+[scorecard-link]: https://scorecard.dev/viewer/?uri=github.com/QSPARC-Labs/qc-ring
 [rustc-image]: https://img.shields.io/badge/rustc-1.85+-blue.svg
 [status-image]: https://img.shields.io/badge/status-prototype-orange.svg
 [license-image]: https://img.shields.io/badge/license-Apache2.0/MIT-blue.svg

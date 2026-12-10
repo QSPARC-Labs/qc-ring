@@ -334,3 +334,143 @@ fn new_operations_check_lengths() {
     .to_string();
     assert_eq!(message, "byte buffer has 14 bytes, expected 13");
 }
+
+/// Every length check of every operation besides `mul` (see
+/// `tests/ring.rs`): the error names the buffer and both lengths, and
+/// nothing is written.
+#[test]
+fn every_buffer_length_is_checked_before_writing() {
+    let ring = Ring::new(83).unwrap(); // 2 words, 11 bytes, invertible
+    let (w, n) = (ring.words(), ring.bytes());
+    let (s, si) = (ring.scratch_words(), ring.invert_scratch_words());
+    let err = |buffer, expected, actual| {
+        Err(Error::BufferLength {
+            buffer,
+            expected,
+            actual,
+        })
+    };
+    let a = vec![1u64; w];
+    let short = vec![1u64; w - 1];
+    let long = vec![1u64; w + 1];
+    // Output and scratch start as 9 and must stay 9.
+    let nines = |len| vec![9u64; len];
+    let unchanged = |v: &[u64]| v.iter().all(|&x| x == 9);
+
+    for (out_len, x, y, scratch_len, want) in [
+        (w - 1, &a, &a, s, err(Buffer::Out, w, w - 1)),
+        (w + 1, &a, &a, s, err(Buffer::Out, w, w + 1)),
+        (w, &short, &a, s, err(Buffer::A, w, w - 1)),
+        (w, &long, &a, s, err(Buffer::A, w, w + 1)),
+        (w, &a, &short, s, err(Buffer::B, w, w - 1)),
+        (w, &a, &long, s, err(Buffer::B, w, w + 1)),
+        (w, &a, &a, s - 1, err(Buffer::Scratch, s, s - 1)),
+    ] {
+        let (mut out, mut scratch) = (nines(out_len), nines(scratch_len));
+        assert_eq!(ring.mul_acc(&mut out, x, y, &mut scratch), want);
+        assert!(unchanged(&out) && unchanged(&scratch), "mul_acc {want:?}");
+    }
+
+    for (out_len, x, want) in [
+        (w - 1, &a, err(Buffer::Out, w, w - 1)),
+        (w + 1, &a, err(Buffer::Out, w, w + 1)),
+        (w, &short, err(Buffer::A, w, w - 1)),
+        (w, &long, err(Buffer::A, w, w + 1)),
+    ] {
+        let mut out = nines(out_len);
+        assert_eq!(ring.square(&mut out, x), want);
+        assert!(unchanged(&out), "square {want:?}");
+        assert_eq!(ring.square_n(&mut out, x, 5), want);
+        assert!(unchanged(&out), "square_n {want:?}");
+        let mut scratch = nines(si);
+        assert_eq!(ring.invert(&mut out, x, &mut scratch).map(drop), want);
+        assert!(unchanged(&out) && unchanged(&scratch), "invert {want:?}");
+    }
+    let (mut out, mut scratch) = (nines(w), nines(si - 1));
+    assert_eq!(
+        ring.invert(&mut out, &a, &mut scratch).map(drop),
+        err(Buffer::Scratch, si, si - 1)
+    );
+    assert!(unchanged(&out) && unchanged(&scratch));
+
+    let bytes = vec![0xffu8; n];
+    for out_len in [w - 1, w + 1] {
+        let mut out = nines(out_len);
+        assert_eq!(
+            ring.load_bytes(&mut out, &bytes),
+            err(Buffer::Out, w, out_len)
+        );
+        assert!(unchanged(&out));
+    }
+    for len in [n - 1, n + 1] {
+        let mut out = nines(w);
+        let bytes = vec![0xffu8; len];
+        assert_eq!(
+            ring.load_bytes(&mut out, &bytes),
+            err(Buffer::Bytes, n, len)
+        );
+        assert!(unchanged(&out));
+    }
+    for x in [&short, &long] {
+        let mut out = vec![7u8; n];
+        assert_eq!(ring.store_bytes(&mut out, x), err(Buffer::A, w, x.len()));
+        assert!(out.iter().all(|&b| b == 7));
+    }
+    for len in [n - 1, n + 1] {
+        let mut out = vec![7u8; len];
+        assert_eq!(ring.store_bytes(&mut out, &a), err(Buffer::Bytes, n, len));
+        assert!(out.iter().all(|&b| b == 7));
+    }
+}
+
+#[test]
+fn invert_scratch_is_two_elements_more_and_its_tail_is_untouched() {
+    for r in [83, 12323] {
+        let ring = Ring::new(r).unwrap();
+        let needed = ring.invert_scratch_words();
+        assert_eq!(needed, ring.scratch_words() + 2 * ring.words(), "r = {r}");
+        let mut a = vec![0u64; ring.words()];
+        a[0] = 0b111;
+        let mut out = vec![0u64; ring.words()];
+        let mut scratch = vec![0x1234u64; needed + 3];
+        assert_eq!(ring.invert(&mut out, &a, &mut scratch), Ok(true));
+        assert!(scratch[..needed].iter().all(|&x| x == 0), "r = {r}");
+        assert!(scratch[needed..].iter().all(|&x| x == 0x1234), "r = {r}");
+    }
+}
+
+#[test]
+fn error_messages() {
+    let length = |buffer, expected, actual| {
+        Error::BufferLength {
+            buffer,
+            expected,
+            actual,
+        }
+        .to_string()
+    };
+    assert_eq!(
+        length(Buffer::Out, 2, 3),
+        "output buffer has 3 words, expected 2"
+    );
+    assert_eq!(
+        length(Buffer::A, 2, 1),
+        "left operand buffer has 1 words, expected 2"
+    );
+    assert_eq!(
+        length(Buffer::B, 2, 1),
+        "right operand buffer has 1 words, expected 2"
+    );
+    assert_eq!(
+        length(Buffer::Scratch, 40, 39),
+        "scratch buffer has 39 words, expected at least 40"
+    );
+    assert_eq!(
+        Error::InvalidDegree.to_string(),
+        "ring degree r must be positive and fit buffer sizes"
+    );
+    assert_eq!(
+        Error::InversionUnsupported.to_string(),
+        "inversion needs a prime r for which 2 generates the group mod r"
+    );
+}
