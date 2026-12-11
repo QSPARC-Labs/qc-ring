@@ -1,0 +1,36 @@
+# ClusterFuzzLite: fuzzes each pull request for a few minutes with the
+# cargo-fuzz targets in fuzz/ (.clusterfuzzlite/ holds the build).
+# https://google.github.io/clusterfuzzlite/running-clusterfuzzlite/github-actions/
+# Code-change mode only reads the corpus; it never uploads one. See
+# cflite_batch.yml for how far the corpus is trusted and for the images
+# the actions run.
+name: cflite-pr
+
+on:
+  pull_request:
+
+permissions: {}
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # Downloads the corpus saved by the batch workflow.
+      actions: read
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.ref }}
+      cancel-in-progress: true
+    steps:
+      - uses: google/clusterfuzzlite/actions/build_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
+        with:
+          language: rust
+          sanitizer: address
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: google/clusterfuzzlite/actions/run_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
+        with:
+          language: rust
+          sanitizer: address
+          mode: code-change
+          fuzz-seconds: 300
+          github-token: ${{ secrets.GITHUB_TOKEN }}

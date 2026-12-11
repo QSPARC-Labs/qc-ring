@@ -1,0 +1,46 @@
+# ClusterFuzzLite: fuzzes the main branch weekly for longer than a pull
+# request can, and saves the corpus as an artifact for later runs.
+#
+# Corpus trust: with no storage repository, ClusterFuzzLite keeps the corpus
+# as GitHub Actions artifacts and takes the newest artifact with the right
+# name from any run in the repository. A pull request's workflow run could
+# upload one. The corpus is only fuzzer input, never code, and these jobs
+# hold no secrets or write permissions. A planted corpus can still waste
+# the run (slow or oversized inputs exhaust time, memory or disk), report
+# false crashes, or steer fuzzing away from useful inputs. The documented
+# alternative, a storage repository written with a personal access token,
+# adds a long-lived secret; it is not used.
+#
+# The actions pin a commit, but run the mutable :v1 ClusterFuzzLite images
+# named in their action.yml; the build image itself is pinned by digest in
+# .clusterfuzzlite/Dockerfile.
+name: cflite-batch
+
+on:
+  schedule:
+    - cron: "29 3 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  fuzz:
+    # Only main: a manual run on another branch would save its corpus too.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # Downloads the corpus saved by earlier runs.
+      actions: read
+    steps:
+      - uses: google/clusterfuzzlite/actions/build_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
+        with:
+          language: rust
+          sanitizer: address
+      - uses: google/clusterfuzzlite/actions/run_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
+        with:
+          language: rust
+          sanitizer: address
+          mode: batch
+          fuzz-seconds: 1800
+          github-token: ${{ secrets.GITHUB_TOKEN }}
