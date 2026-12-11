@@ -3,9 +3,13 @@
 //! polynomials over GF(2) into 128 bits.
 //!
 //! Compiled only when the instruction is enabled for the whole build (see
-//! the crate documentation), and the only module of the crate with `unsafe`
-//! code: the `core::arch` intrinsics must be called in an `unsafe` block even
-//! when their target feature is enabled at compile time. Each block calls
+//! the crate documentation). The kernel, [`mul`], is an `unsafe fn` with the
+//! target feature, called through [`Clmul`], whose values exist only where
+//! the CPU has the instruction.
+//!
+//! This is the only module of the crate with `unsafe` code. The
+//! `core::arch` intrinsics must be called in an `unsafe` block even when
+//! their target feature is enabled at compile time. Each block calls
 //! intrinsics on values only, never on pointers, so the one thing it relies
 //! on is that the CPU has the instruction, and its `SAFETY` comment says why.
 //!
@@ -22,6 +26,7 @@
 
 #![allow(unsafe_code)]
 
+use crate::karatsuba::{self, BaseCase};
 use zeroize::Zeroize;
 
 /// Operand length, in 64-bit words, at or below which this base case is
@@ -31,6 +36,50 @@ pub(crate) const BASE_WORDS: usize = 20;
 /// Lanes of two words in an operand of `BASE_WORDS` words.
 const LANES: usize = BASE_WORDS.div_ceil(2);
 
+/// The carry-less multiply base case. A value of this type exists only
+/// where the CPU has the instruction, which is what makes it safe to call
+/// the kernel through it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Clmul(());
+
+impl Clmul {
+    /// The base case. This module is compiled only in builds that enable
+    /// the instruction, which run only on CPUs that have it.
+    pub(crate) const fn new() -> Self {
+        Self(())
+    }
+}
+
+impl BaseCase for Clmul {
+    const WORDS: usize = BASE_WORDS;
+
+    #[inline(always)]
+    fn mul(self, out: &mut [u64], a: &[u64], b: &[u64], last: u64) {
+        // SAFETY: `self` exists, so the CPU has the instruction (see
+        // `Clmul`), which is the only precondition of `mul`.
+        unsafe { mul(out, a, b, last) }
+    }
+}
+
+/// Scratch words [`mul_pieces`] needs for `n`-word operands, or `None` on
+/// overflow: that of Karatsuba over this base case.
+pub(crate) const fn pieces_scratch_words(n: usize) -> Option<usize> {
+    karatsuba::pieces_scratch_words::<Clmul>(n)
+}
+
+/// Passes the product `a * b` to `add` in pieces, as `toom::mul_pieces`
+/// does: Karatsuba over this base case. Toom-3 over it was slower at every
+/// length measured.
+pub(crate) fn mul_pieces(
+    a: &[u64],
+    b: &[u64],
+    last: u64,
+    scratch: &mut [u64],
+    add: impl FnMut(usize, &[u64]),
+) {
+    karatsuba::mul_pieces(a, b, last, scratch, Clmul::new(), add);
+}
+
 /// Writes `a * b` into `out` for operands of `n <= BASE_WORDS` words,
 /// dispatching on the public number of lanes so that each size gets
 /// fixed-size, unrolled code.
@@ -38,19 +87,30 @@ const LANES: usize = BASE_WORDS.div_ceil(2);
 /// Contract as for the portable base case: `a.len() == b.len() == n`,
 /// `out.len() == 2 * n`, and the last word of `a` and of `b` is read through
 /// the mask `last`.
-pub(crate) fn mul(out: &mut [u64], a: &[u64], b: &[u64], last: u64) {
-    match a.len().div_ceil(2) {
-        1 => mul_lanes::<1>(out, a, b, last),
-        2 => mul_lanes::<2>(out, a, b, last),
-        3 => mul_lanes::<3>(out, a, b, last),
-        4 => mul_lanes::<4>(out, a, b, last),
-        5 => mul_lanes::<5>(out, a, b, last),
-        6 => mul_lanes::<6>(out, a, b, last),
-        7 => mul_lanes::<7>(out, a, b, last),
-        8 => mul_lanes::<8>(out, a, b, last),
-        9 => mul_lanes::<9>(out, a, b, last),
-        10 => mul_lanes::<10>(out, a, b, last),
-        _ => unreachable!("clmul::mul: operands longer than BASE_WORDS"),
+///
+/// # Safety
+///
+/// The CPU must have the carry-less multiply: PCLMULQDQ on x86-64, FEAT_AES
+/// and FEAT_PMULL on AArch64. Call it through [`Clmul`].
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "pclmulqdq"))]
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "aes"))]
+unsafe fn mul(out: &mut [u64], a: &[u64], b: &[u64], last: u64) {
+    // SAFETY, for every arm: `mul_lanes` has the same target feature and
+    // precondition as this function.
+    unsafe {
+        match a.len().div_ceil(2) {
+            1 => mul_lanes::<1>(out, a, b, last),
+            2 => mul_lanes::<2>(out, a, b, last),
+            3 => mul_lanes::<3>(out, a, b, last),
+            4 => mul_lanes::<4>(out, a, b, last),
+            5 => mul_lanes::<5>(out, a, b, last),
+            6 => mul_lanes::<6>(out, a, b, last),
+            7 => mul_lanes::<7>(out, a, b, last),
+            8 => mul_lanes::<8>(out, a, b, last),
+            9 => mul_lanes::<9>(out, a, b, last),
+            10 => mul_lanes::<10>(out, a, b, last),
+            _ => unreachable!("clmul::mul: operands longer than BASE_WORDS"),
+        }
     }
 }
 
@@ -64,7 +124,15 @@ pub(crate) fn mul(out: &mut [u64], a: &[u64], b: &[u64], last: u64) {
 /// of the product are formed in order: for lane `k`, the sums of `l`, `h`
 /// and `(x_i0 + x_i1)(y_j0 + y_j1)` over `i + j = k` are accumulated in
 /// registers, and `m` is formed from them once.
-fn mul_lanes<const L: usize>(out: &mut [u64], a: &[u64], b: &[u64], last: u64) {
+///
+/// # Safety
+///
+/// The CPU must have the carry-less multiply, as for [`mul`]. The lengths
+/// are checked by slice indexing, not assumed.
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "pclmulqdq"))]
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "aes"))]
+#[inline]
+unsafe fn mul_lanes<const L: usize>(out: &mut [u64], a: &[u64], b: &[u64], last: u64) {
     let n = a.len();
     debug_assert!(n.div_ceil(2) == L && b.len() == n && out.len() == 2 * n);
     let mut x = [Lane::zero(); LANES];
@@ -103,9 +171,13 @@ fn mul_lanes<const L: usize>(out: &mut [u64], a: &[u64], b: &[u64], last: u64) {
         let mut mid = Lane::zero();
         for i in k.saturating_sub(L - 1)..=k.min(L - 1) {
             let j = k - i;
-            low = low.xor(x[i].mul_low(y[j]));
-            high = high.xor(x[i].mul_high(y[j]));
-            mid = mid.xor(fx[i].mul_low(fy[j]));
+            // SAFETY: the caller of this function guarantees the
+            // carry-less multiply, the only precondition of these calls.
+            unsafe {
+                low = low.xor(x[i].mul_low(y[j]));
+                high = high.xor(x[i].mul_high(y[j]));
+                mid = mid.xor(fx[i].mul_low(fy[j]));
+            }
         }
         let m = mid.xor(low).xor(high);
         let lane = low.xor(m.shift_up()).xor(carry);
@@ -133,8 +205,8 @@ struct Lane(__m128i);
 
 // Every intrinsic below needs SSE2, which every x86-64 CPU has and the
 // x86-64 targets enable, except `_mm_clmulepi64_si128`, which needs
-// PCLMULQDQ. None takes a pointer, so the CPU features are their only
-// precondition.
+// PCLMULQDQ and is called only from the `unsafe` methods that require it.
+// None takes a pointer, so the CPU features are their only precondition.
 #[cfg(target_arch = "x86_64")]
 impl Lane {
     #[inline(always)]
@@ -197,17 +269,24 @@ impl Lane {
     }
 
     /// Carry-less product of the low words.
+    ///
+    /// # Safety
+    ///
+    /// The CPU must have PCLMULQDQ.
     #[inline(always)]
-    fn mul_low(self, other: Self) -> Self {
-        // SAFETY: this module is compiled only with the `pclmulqdq` target
-        // feature enabled for the whole build, which declares that the CPU
-        // running it has PCLMULQDQ (the compiler may emit it anywhere).
+    unsafe fn mul_low(self, other: Self) -> Self {
+        // SAFETY: the caller guarantees PCLMULQDQ, the intrinsic's only
+        // precondition.
         Self(unsafe { _mm_clmulepi64_si128::<0x00>(self.0, other.0) })
     }
 
     /// Carry-less product of the high words.
+    ///
+    /// # Safety
+    ///
+    /// The CPU must have PCLMULQDQ.
     #[inline(always)]
-    fn mul_high(self, other: Self) -> Self {
+    unsafe fn mul_high(self, other: Self) -> Self {
         // SAFETY: as in `mul_low`.
         Self(unsafe { _mm_clmulepi64_si128::<0x11>(self.0, other.0) })
     }
@@ -272,26 +351,39 @@ impl Lane {
     }
 
     /// Carry-less product of the low words.
+    ///
+    /// # Safety
+    ///
+    /// As for [`pmull`].
     #[inline(always)]
-    fn mul_low(self, other: Self) -> Self {
-        Self(pmull(self.0 as u64, other.0 as u64))
+    unsafe fn mul_low(self, other: Self) -> Self {
+        // SAFETY: the caller's guarantee is that of `pmull`.
+        Self(unsafe { pmull(self.0 as u64, other.0 as u64) })
     }
 
     /// Carry-less product of the high words.
+    ///
+    /// # Safety
+    ///
+    /// As for [`pmull`].
     #[inline(always)]
-    fn mul_high(self, other: Self) -> Self {
-        Self(pmull((self.0 >> 64) as u64, (other.0 >> 64) as u64))
+    unsafe fn mul_high(self, other: Self) -> Self {
+        // SAFETY: the caller's guarantee is that of `pmull`.
+        Self(unsafe { pmull((self.0 >> 64) as u64, (other.0 >> 64) as u64) })
     }
 }
 
 /// Carry-less product of two words, by PMULL.
+///
+/// # Safety
+///
+/// The CPU must have FEAT_AES and FEAT_PMULL (Rust's `aes` feature, which
+/// implies `neon`).
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-fn pmull(a: u64, b: u64) -> u128 {
-    // SAFETY: this module is compiled only with the `aes` target feature
-    // enabled for the whole build, which declares that the CPU running it
-    // has FEAT_AES and FEAT_PMULL (Rust's `aes` feature covers both, and
-    // implies `neon`), the features `vmull_p64` requires.
+unsafe fn pmull(a: u64, b: u64) -> u128 {
+    // SAFETY: the caller guarantees the features `vmull_p64` requires, its
+    // only precondition: it takes no pointer.
     unsafe { core::arch::aarch64::vmull_p64(a, b) }
 }
 
@@ -303,11 +395,17 @@ impl Zeroize for Lane {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     extern crate alloc;
-    use super::{BASE_WORDS, mul};
-    use crate::karatsuba;
+    extern crate std;
+    use super::{BASE_WORDS, Clmul};
+    use crate::karatsuba::{self, BaseCase, tests as karatsuba_tests};
     use alloc::{vec, vec::Vec};
+
+    /// The base case: always there in the builds with this module.
+    pub(crate) fn available() -> Option<Clmul> {
+        Some(Clmul::new())
+    }
 
     fn next(state: &mut u64) -> u64 {
         // xorshift64*, deterministic test data only.
@@ -356,13 +454,14 @@ mod tests {
 
     #[test]
     fn base_case_matches_reference_and_portable() {
+        let Some(clmul) = available() else { return };
         let mut state = 0x243f_6a88_85a3_08d3;
         for n in 1..=BASE_WORDS {
             for (a, b) in cases(n, &mut state) {
                 let want = reference(&a, &b);
                 // Dirty output: every word must be written.
                 let mut got = vec![0x5555_5555_5555_5555; 2 * n];
-                mul(&mut got, &a, &b, u64::MAX);
+                clmul.mul(&mut got, &a, &b, u64::MAX);
                 assert_eq!(got, want, "n = {n}, a = {a:x?}, b = {b:x?}");
                 if n <= karatsuba::BASE_WORDS {
                     let mut portable = vec![0; 2 * n];
@@ -377,7 +476,7 @@ mod tests {
                         x[n - 1] &= last;
                         x
                     };
-                    mul(&mut got, &a, &b, last);
+                    clmul.mul(&mut got, &a, &b, last);
                     let want = reference(&masked(&a), &masked(&b));
                     assert_eq!(got, want, "n = {n}, last = {last:#x}");
                 }
@@ -387,6 +486,10 @@ mod tests {
 
     #[test]
     fn karatsuba_over_base_case_matches_reference() {
+        let Some(clmul) = available() else { return };
+        karatsuba_tests::check_mul(clmul);
+        karatsuba_tests::check_pieces(clmul);
+        karatsuba_tests::check_scratch_sizes::<Clmul>();
         let mut state = 0x1319_8a2e_0370_7344;
         let b = BASE_WORDS;
         // Every length up to 64 words, and around one, two and four times
@@ -397,20 +500,24 @@ mod tests {
         for &n in &sizes {
             for (x, y) in cases(n, &mut state) {
                 let mut got = vec![u64::MAX; 2 * n];
-                let mut scratch = vec![0x5555_5555_5555_5555; karatsuba::scratch_words(n).unwrap()];
-                karatsuba::mul(&mut got, &x, &y, u64::MAX, &mut scratch);
+                let words = karatsuba::scratch_words::<Clmul>(n).unwrap();
+                let mut scratch = vec![0x5555_5555_5555_5555; words];
+                karatsuba::mul(&mut got, &x, &y, u64::MAX, &mut scratch, clmul);
                 assert_eq!(got, reference(&x, &y), "n = {n}");
             }
         }
     }
 
-    /// `mul` refuses operands longer than its base case rather than
+    /// The kernel refuses operands longer than its base case rather than
     /// computing a wrong product; `karatsuba::mul` never passes them.
     #[test]
-    #[should_panic(expected = "clmul::mul: operands longer than BASE_WORDS")]
     fn refuses_long_operands() {
+        let Some(clmul) = available() else { return };
         let x = [1u64; BASE_WORDS + 1];
         let mut out = [0u64; 2 * (BASE_WORDS + 1)];
-        mul(&mut out, &x, &x, u64::MAX);
+        let result = std::panic::catch_unwind(move || clmul.mul(&mut out, &x, &x, u64::MAX));
+        // The message is a constant, so the payload is a `&str`.
+        let message = *result.unwrap_err().downcast_ref::<&str>().unwrap();
+        assert!(message.ends_with("clmul::mul: operands longer than BASE_WORDS"));
     }
 }

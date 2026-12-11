@@ -361,14 +361,13 @@ mod power;
 ))]
 mod toom;
 
-// The top level of the product. With the carry-less multiply as the base
-// case (module `clmul`), the product is Karatsuba alone: Toom-3 over it was
-// slower at every length measured.
+// The top level of the product: Karatsuba over the carry-less multiply in
+// builds with module `clmul`, Toom-3 over the portable base case otherwise.
 #[cfg(any(
     all(target_arch = "x86_64", target_feature = "pclmulqdq"),
     all(target_arch = "aarch64", target_feature = "aes")
 ))]
-use karatsuba::{mul_pieces, pieces_scratch_words};
+use clmul::{mul_pieces, pieces_scratch_words};
 #[cfg(not(any(
     all(target_arch = "x86_64", target_feature = "pclmulqdq"),
     all(target_arch = "aarch64", target_feature = "aes")

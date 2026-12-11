@@ -14,7 +14,7 @@
 //! The linear passes are kept out of line: inlined, each copy is unrolled,
 //! which on Cortex-M3 made the library 6 KB larger and no faster.
 
-use crate::karatsuba::{self, checked_sum};
+use crate::karatsuba::{self, Portable, checked_sum};
 
 /// Operand length, in 64-bit words, from which Toom-3 is used; shorter
 /// operands go to Karatsuba. Rust 1.100.1, release, at the HQC and BIKE
@@ -69,7 +69,7 @@ pub(crate) const fn scratch_words(n: usize) -> Option<usize> {
         };
         total = sum;
     }
-    checked_sum(karatsuba::scratch_words(n), total)
+    checked_sum(karatsuba::scratch_words::<Portable>(n), total)
 }
 
 /// Scratch words [`mul_pieces`] needs for `n`-word operands, or `None` on
@@ -98,7 +98,7 @@ pub(crate) fn mul(out: &mut [u64], a: &[u64], b: &[u64], last: u64, scratch: &mu
     debug_assert_eq!(out.len(), 2 * n);
 
     if n < TOOM_WORDS {
-        karatsuba::mul(out, a, b, last, scratch);
+        karatsuba::mul(out, a, b, last, scratch, Portable);
         return;
     }
 
@@ -381,7 +381,7 @@ mod tests {
         TOOM_WORDS, divide_by_x2_plus_x, mul, mul_pieces, pieces_scratch_words, scratch_words,
         third,
     };
-    use crate::karatsuba;
+    use crate::karatsuba::{self, Portable};
     use alloc::{vec, vec::Vec};
 
     fn next(state: &mut u64) -> u64 {
@@ -518,7 +518,7 @@ mod tests {
             assert_eq!(pieces_scratch_words(n), Some(pieces), "n = {n}");
         }
         for n in 0..TOOM_WORDS {
-            assert_eq!(scratch_words(n), karatsuba::scratch_words(n));
+            assert_eq!(scratch_words(n), karatsuba::scratch_words::<Portable>(n));
             let pieces = 2 * n + scratch_words(n).unwrap();
             assert_eq!(pieces_scratch_words(n), Some(pieces), "n = {n}");
         }
@@ -538,7 +538,7 @@ mod tests {
             n = n.div_ceil(3) + 1;
             total += 6 * n;
         }
-        total + karatsuba::scratch_words(n as usize).unwrap() as u128
+        total + karatsuba::scratch_words::<Portable>(n as usize).unwrap() as u128
     }
 
     #[allow(clippy::as_conversions, reason = "a usize constant widened to u128")]
