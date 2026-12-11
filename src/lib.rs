@@ -529,7 +529,7 @@ const MAX_SLICE_WORDS: usize = isize::MAX.unsigned_abs() / size_of::<u64>();
 const REPEATED_SQUARING_BELOW: usize = 8;
 
 /// Errors returned by this crate.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Error {
     /// `r` is zero, or so large that the scratch buffer could not exist.
@@ -549,7 +549,7 @@ pub enum Error {
 }
 
 /// Names the argument an [`Error::BufferLength`] refers to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Buffer {
     /// The output.
@@ -614,7 +614,7 @@ impl fmt::Display for Buffer {
 /// The ring GF(2)\[x\]/(x^r - 1) for a fixed `r`.
 ///
 /// Holds only public sizes; it is cheap to copy.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Ring {
     r: usize,
     words: usize,
