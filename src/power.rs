@@ -22,28 +22,26 @@ const fn add_mod(x: usize, y: usize, r: usize) -> usize {
 }
 
 /// `x * y mod r` for `x, y < r`, by doubling and adding, so that no
-/// multiply instruction is emitted. All values are public.
+/// multiply instruction is emitted. The loop runs once per bit of `y` up to
+/// its top set bit. All values are public.
 const fn mul_mod(x: usize, y: usize, r: usize) -> usize {
     let mut acc = 0;
-    let mut i = usize::BITS;
-    while i > 0 {
-        i -= 1;
-        acc = add_mod(acc, acc, r);
-        if (y >> i) & 1 == 1 {
+    let mut x = x;
+    let mut y = y;
+    while y > 0 {
+        if y & 1 == 1 {
             acc = add_mod(acc, x, r);
         }
+        x = add_mod(x, x, r);
+        y >>= 1;
     }
     acc
 }
 
-/// `2^k mod r` for `r >= 1`.
-pub(crate) const fn pow2_mod(k: usize, r: usize) -> usize {
-    if r == 1 {
-        return 0;
-    }
+/// `base^k mod r` for `base < r`, by squaring and multiplying.
+const fn pow_mod(base: usize, k: usize, r: usize) -> usize {
     let mut result = 1;
-    // r >= 2 here.
-    let mut base = if r == 2 { 0 } else { 2 };
+    let mut base = base;
     let mut k = k;
     while k > 0 {
         if k & 1 == 1 {
@@ -53,6 +51,101 @@ pub(crate) const fn pow2_mod(k: usize, r: usize) -> usize {
         k >>= 1;
     }
     result
+}
+
+/// `2^k mod r` for `r >= 2`. [`crate::Ring::square_n`] calls it only for
+/// even `r`; odd `r`, `r = 1` included, goes to [`frobenius_odd`].
+pub(crate) const fn pow2_mod(k: usize, r: usize) -> usize {
+    debug_assert!(r >= 2);
+    if r == 2 {
+        pow_mod(0, k, r)
+    } else {
+        pow_mod(2, k, r)
+    }
+}
+
+/// `2^-k mod r` for odd `r`. The inverse of 2 is `(r + 1) / 2`, written
+/// so that it does not overflow.
+const fn inverse_pow2_mod(k: usize, r: usize) -> usize {
+    if r == 1 {
+        0
+    } else {
+        pow_mod((r >> 1) + 1, k, r)
+    }
+}
+
+/// Coefficient `s` of `a`, for `s < r`.
+#[allow(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "the value is a single bit"
+)]
+fn coefficient(a: &[u64], s: usize) -> u32 {
+    ((a[s >> 6] >> (s & 63)) & 1) as u32
+}
+
+/// Index streams in [`frobenius_odd`], each filling a run of
+/// `64 / STREAMS` bits of every output word. Four were fastest on x86-64.
+/// On 32-bit targets, which have fewer registers, two took 14% fewer
+/// instructions than four on Cortex-M3 and 6% more on RV32I.
+#[cfg(target_pointer_width = "64")]
+const STREAMS: usize = 4;
+#[cfg(not(target_pointer_width = "64"))]
+const STREAMS: usize = 2;
+#[allow(
+    clippy::integer_division_remainder_used,
+    reason = "evaluated at compile time"
+)]
+const RUN: usize = 64 / STREAMS;
+
+/// Writes `a^(2^n)` into `out` for odd `r`, except the padding bits of the
+/// last word, which the caller clears.
+///
+/// For odd `r`, 2 is invertible mod `r`, so `i -> i 2^n mod r` is a
+/// permutation, and coefficient `j` of `a^(2^n)` is coefficient
+/// `j 2^-n mod r` of `a`. Applying this inverted permutation reads each
+/// output bit from its source and writes each output word once, instead of
+/// writing every bit to a scattered position (Drucker, Gueron and Kostic,
+/// "Fast polynomial inversion for post quantum QC-MDPC cryptography",
+/// CSCML 2020, Section 4). Their tables of positions are replaced here by
+/// additions mod `r`, kept in [`STREAMS`] independent streams so that
+/// consecutive loads do not wait on one chain of additions. Every position
+/// depends only on `r` and `n`.
+pub(crate) fn frobenius_odd(out: &mut [u64], a: &[u64], r: usize, n: usize) {
+    debug_assert!(r & 1 == 1 && a.len() == out.len() && r <= 64 * out.len());
+    let step = inverse_pow2_mod(n, r);
+    // Stream g starts at bit RUN g of word 0. After its run it is at bit
+    // RUN (g + 1), and it skips the other runs to reach bit RUN g of the
+    // next word.
+    let mut run_step = 0;
+    for _ in 0..RUN {
+        run_step = add_mod(run_step, step, r);
+    }
+    let mut skip = 0;
+    for _ in 1..STREAMS {
+        skip = add_mod(skip, run_step, r);
+    }
+    let mut source = [0; STREAMS];
+    for g in 1..STREAMS {
+        source[g] = add_mod(source[g - 1], run_step, r);
+    }
+    for o in out.iter_mut() {
+        let mut runs = [0u32; STREAMS];
+        for t in 0..RUN {
+            for (run, s) in runs.iter_mut().zip(source.iter_mut()) {
+                *run |= coefficient(a, *s) << t;
+                *s = add_mod(*s, step, r);
+            }
+        }
+        for s in &mut source {
+            *s = add_mod(*s, skip, r);
+        }
+        let mut word = 0;
+        for (g, run) in runs.iter().enumerate() {
+            word |= u64::from(*run) << (RUN * g);
+        }
+        *o = word;
+    }
 }
 
 /// Position of the top set bit of `n >= 1`. A cursor bit is shifted up one
@@ -117,7 +210,8 @@ mod tests {
         assert_eq!(mul_mod(usize::MAX - 1, usize::MAX - 1, usize::MAX), 1);
         assert_eq!(pow2_mod(0, 13), 1);
         assert_eq!(pow2_mod(10, 1000), 24);
-        assert_eq!(pow2_mod(usize::MAX, 1), 0);
+        assert_eq!(pow2_mod(0, 2), 1);
+        assert_eq!(pow2_mod(usize::MAX, 2), 0);
         // 2 has order 12 mod 13.
         assert_eq!(pow2_mod(12, 13), 1);
         assert_eq!(pow2_mod(12 * 1000 + 5, 13), 6);
