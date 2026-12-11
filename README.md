@@ -16,9 +16,16 @@ behind quasi-cyclic code-based cryptography such as HQC and BIKE.
 - Multiply (`mul`, `mul_acc`), square (`square`, `square_n`), invert
   (`invert`, for BIKE-style `r`), and convert to and from bytes, for any
   `r >= 1` whose buffers fit in memory.
-- `no_std`, no allocation. No `unsafe` outside the carry-less multiply base
-  case, which is built only when the target enables PCLMULQDQ (x86-64) or
-  PMULL (AArch64).
+- `no_std`, no allocation. Uses the CPU's carry-less multiply (PCLMULQDQ on
+  x86-64, PMULL on AArch64):
+  - with no check, in builds that enable it (`-C target-feature=+pclmulqdq`,
+    or `aes` on AArch64, the default on Apple targets);
+  - detected at run time and cached, in default builds for x86-64 with an
+    operating system (not SGX or UEFI) and for 64-bit AArch64 Linux and
+    Android, where detection calls `getauxval` and so links the C library.
+
+  Other targets, and `--cfg qc_ring_backend="portable"` on any target, use
+  a portable base case. No `unsafe` outside the hardware base case.
 - Coefficient `x^i` is bit `i % 64` of word `i / 64`. Padding bits above
   `x^(r-1)` are ignored on input and cleared on output.
 - Checked against a naive reference for every `r` up to 300, against

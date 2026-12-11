@@ -40,6 +40,7 @@ pub(crate) trait BaseCase: Copy {
 #[derive(Clone, Copy, Debug)]
 #[cfg(any(
     test,
+    qc_ring_backend = "portable",
     not(any(
         all(target_arch = "x86_64", target_feature = "pclmulqdq"),
         all(target_arch = "aarch64", target_feature = "aes")
@@ -49,6 +50,7 @@ pub(crate) struct Portable;
 
 #[cfg(any(
     test,
+    qc_ring_backend = "portable",
     not(any(
         all(target_arch = "x86_64", target_feature = "pclmulqdq"),
         all(target_arch = "aarch64", target_feature = "aes")

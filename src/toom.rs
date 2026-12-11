@@ -374,6 +374,17 @@ fn xor_masked(dst: &mut [u64], src: &[u64], last: u64) {
     dst[j] ^= src[j] & !last;
 }
 
+/// The base case of builds whose product is Toom-3 alone, by the name the
+/// tests and CI use (see `selected_base_case` in `clmul`).
+#[cfg(test)]
+#[allow(
+    dead_code,
+    reason = "used only where Toom-3 is the top level of the product"
+)]
+pub(crate) const fn selected_base_case() -> &'static str {
+    "portable"
+}
+
 #[cfg(test)]
 mod tests {
     extern crate alloc;
@@ -383,6 +394,13 @@ mod tests {
     };
     use crate::karatsuba::{self, Portable};
     use alloc::{vec, vec::Vec};
+
+    /// Every test build has the name, including those whose product is not
+    /// Toom-3 alone and so do not use it.
+    #[test]
+    fn names_the_portable_base_case() {
+        assert_eq!(super::selected_base_case(), "portable");
+    }
 
     fn next(state: &mut u64) -> u64 {
         // xorshift64*, deterministic test data only.

@@ -2,16 +2,21 @@
 //! x86-64 and PMULL on AArch64, each of which multiplies two 64-bit words as
 //! polynomials over GF(2) into 128 bits.
 //!
-//! Compiled only when the instruction is enabled for the whole build (see
-//! the crate documentation). The kernel, [`mul`], is an `unsafe fn` with the
-//! target feature, called through [`Clmul`], whose values exist only where
-//! the CPU has the instruction.
+//! The instruction is selected at compile time when the build enables it
+//! (the `pclmulqdq` target feature on x86-64, `aes` on AArch64), and
+//! otherwise at run time, where the crate can ask the CPU or the operating
+//! system whether it has the instruction (see [`Clmul`]). The kernel, [`mul`],
+//! is compiled with the target feature in both cases, so the intrinsics are
+//! inlined into it; only the Karatsuba levels above it are compiled for the
+//! baseline target. It is called once per base-case product, on up to 20
+//! words, so the call costs little next to the product.
 //!
 //! This is the only module of the crate with `unsafe` code. The
-//! `core::arch` intrinsics must be called in an `unsafe` block even when
-//! their target feature is enabled at compile time. Each block calls
-//! intrinsics on values only, never on pointers, so the one thing it relies
-//! on is that the CPU has the instruction, and its `SAFETY` comment says why.
+//! `core::arch` intrinsics must be called in an `unsafe` block, and so must
+//! the kernel when the feature is not enabled for the whole build. Each
+//! block calls intrinsics on values only, never on pointers, so the one
+//! thing it relies on is that the CPU has the instruction, and its `SAFETY`
+//! comment says why.
 //!
 //! The operands are split into lanes of two words. Each pair of lanes is
 //! multiplied by one Karatsuba step on words, three carry-less multiplies,
@@ -27,6 +32,11 @@
 #![allow(unsafe_code)]
 
 use crate::karatsuba::{self, BaseCase};
+#[cfg(not(any(
+    all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+    all(target_arch = "aarch64", target_feature = "aes")
+)))]
+use crate::toom;
 use zeroize::Zeroize;
 
 /// Operand length, in 64-bit words, at or below which this base case is
@@ -39,16 +49,71 @@ const LANES: usize = BASE_WORDS.div_ceil(2);
 /// The carry-less multiply base case. A value of this type exists only
 /// where the CPU has the instruction, which is what makes it safe to call
 /// the kernel through it.
+///
+/// Whether the CPU has the instruction is public: it depends on the
+/// hardware, never on the operands. Selecting a base case from it is a
+/// branch on a public flag.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Clmul(());
 
 impl Clmul {
-    /// The base case. This module is compiled only in builds that enable
-    /// the instruction, which run only on CPUs that have it.
+    /// The base case, in builds that enable the instruction at compile time
+    /// and so may run only on CPUs that have it.
+    #[cfg(any(
+        all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+        all(target_arch = "aarch64", target_feature = "aes")
+    ))]
     pub(crate) const fn new() -> Self {
         Self(())
     }
+
+    /// The base case if this CPU has the instruction, `None` if not.
+    ///
+    /// The answer comes from `cpufeatures`: CPUID on x86-64, and
+    /// `getauxval` (through `libc`) on 64-bit AArch64 Linux and Android. It
+    /// is cached in an atomic once computed; threads that make their first
+    /// calls at the same time may each compute it, with the same result.
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+        all(target_arch = "aarch64", target_feature = "aes")
+    )))]
+    #[inline]
+    pub(crate) fn detect() -> Option<Self> {
+        if detected::get() && !portable_forced() {
+            Some(Self(()))
+        } else {
+            None
+        }
+    }
 }
+
+// The `cpufeatures` check behind `Clmul::detect`. Rust's `aes` feature on
+// AArch64 needs FEAT_AES and FEAT_PMULL (and implies `neon`), and
+// `cpufeatures` checks all of them.
+#[cfg(all(target_arch = "x86_64", not(target_feature = "pclmulqdq")))]
+cpufeatures::new!(detected, "pclmulqdq");
+#[cfg(all(target_arch = "aarch64", not(target_feature = "aes")))]
+cpufeatures::new!(detected, "aes");
+
+/// Whether a test has asked for the portable base case on this thread (see
+/// `tests::portable`); never outside the tests.
+#[cfg(not(any(
+    test,
+    all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+    all(target_arch = "aarch64", target_feature = "aes")
+)))]
+const fn portable_forced() -> bool {
+    false
+}
+
+#[cfg(all(
+    test,
+    not(any(
+        all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+        all(target_arch = "aarch64", target_feature = "aes")
+    ))
+))]
+use tests::portable_forced;
 
 impl BaseCase for Clmul {
     const WORDS: usize = BASE_WORDS;
@@ -61,15 +126,61 @@ impl BaseCase for Clmul {
     }
 }
 
+/// The base case of this build on this CPU, by the names the tests and CI
+/// use: `static` where it is selected at compile time, else
+/// `dispatch-clmul` or `dispatch-portable`.
+#[cfg(test)]
+pub(crate) fn selected_base_case() -> &'static str {
+    #[cfg(any(
+        all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+        all(target_arch = "aarch64", target_feature = "aes")
+    ))]
+    return "static";
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+        all(target_arch = "aarch64", target_feature = "aes")
+    )))]
+    match Clmul::detect() {
+        Some(_) => "dispatch-clmul",
+        None => "dispatch-portable",
+    }
+}
+
 /// Scratch words [`mul_pieces`] needs for `n`-word operands, or `None` on
 /// overflow: that of Karatsuba over this base case.
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+    all(target_arch = "aarch64", target_feature = "aes")
+))]
 pub(crate) const fn pieces_scratch_words(n: usize) -> Option<usize> {
     karatsuba::pieces_scratch_words::<Clmul>(n)
+}
+
+/// Scratch words [`mul_pieces`] needs for `n`-word operands, or `None` on
+/// overflow: enough for either base case, since the choice is made at run
+/// time. At the HQC and BIKE lengths the portable product needs more.
+#[cfg(not(any(
+    all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+    all(target_arch = "aarch64", target_feature = "aes")
+)))]
+pub(crate) const fn pieces_scratch_words(n: usize) -> Option<usize> {
+    match (
+        karatsuba::pieces_scratch_words::<Clmul>(n),
+        toom::pieces_scratch_words(n),
+    ) {
+        (Some(x), Some(y)) if x >= y => Some(x),
+        (Some(_), y) => y,
+        (None, _) => None,
+    }
 }
 
 /// Passes the product `a * b` to `add` in pieces, as `toom::mul_pieces`
 /// does: Karatsuba over this base case. Toom-3 over it was slower at every
 /// length measured.
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+    all(target_arch = "aarch64", target_feature = "aes")
+))]
 pub(crate) fn mul_pieces(
     a: &[u64],
     b: &[u64],
@@ -78,6 +189,28 @@ pub(crate) fn mul_pieces(
     add: impl FnMut(usize, &[u64]),
 ) {
     karatsuba::mul_pieces(a, b, last, scratch, Clmul::new(), add);
+}
+
+/// Passes the product `a * b` to `add` in pieces, as `toom::mul_pieces`
+/// does: Karatsuba over this base case if the CPU has the instruction, and
+/// `toom::mul_pieces` over the portable one if not. The branch depends only
+/// on the CPU, never on the operands. `scratch` must hold
+/// [`pieces_scratch_words`], enough for either.
+#[cfg(not(any(
+    all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+    all(target_arch = "aarch64", target_feature = "aes")
+)))]
+pub(crate) fn mul_pieces(
+    a: &[u64],
+    b: &[u64],
+    last: u64,
+    scratch: &mut [u64],
+    add: impl FnMut(usize, &[u64]),
+) {
+    match Clmul::detect() {
+        Some(clmul) => karatsuba::mul_pieces(a, b, last, scratch, clmul, add),
+        None => toom::mul_pieces(a, b, last, scratch, add),
+    }
 }
 
 /// Writes `a * b` into `out` for operands of `n <= BASE_WORDS` words,
@@ -95,6 +228,8 @@ pub(crate) fn mul_pieces(
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "pclmulqdq"))]
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "aes"))]
 unsafe fn mul(out: &mut [u64], a: &[u64], b: &[u64], last: u64) {
+    #[cfg(test)]
+    tests::KERNEL_CALLS.set(tests::KERNEL_CALLS.get() + 1);
     // SAFETY, for every arm: `mul_lanes` has the same target feature and
     // precondition as this function.
     unsafe {
@@ -401,10 +536,189 @@ pub(crate) mod tests {
     use super::{BASE_WORDS, Clmul};
     use crate::karatsuba::{self, BaseCase, tests as karatsuba_tests};
     use alloc::{vec, vec::Vec};
+    use core::cell::Cell;
 
-    /// The base case: always there in the builds with this module.
+    std::thread_local! {
+        /// Calls of the kernel on this thread, counted in test builds.
+        pub(crate) static KERNEL_CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// A product through the public API runs the kernel exactly when this
+    /// build and CPU select it, so a run that reports the carry-less
+    /// multiply has also executed it.
+    #[test]
+    fn product_runs_the_selected_kernel() {
+        assert_eq!(
+            kernel_runs(),
+            super::selected_base_case() != "dispatch-portable"
+        );
+    }
+
+    /// Whether `Ring::mul` on this thread calls the kernel.
+    fn kernel_runs() -> bool {
+        let ring = crate::Ring::new(12323).unwrap();
+        let a = vec![0x9e37_79b9_7f4a_7c15; ring.words()];
+        let mut out = vec![0; ring.words()];
+        let mut scratch = vec![0; ring.scratch_words()];
+        let before = KERNEL_CALLS.get();
+        ring.mul(&mut out, &a, &a, &mut scratch).unwrap();
+        KERNEL_CALLS.get() > before
+    }
+
+    /// The base case, if this CPU has the instruction. Every test of it
+    /// runs only then; the coverage check of CI fails if they do not run.
+    #[cfg(any(
+        all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+        all(target_arch = "aarch64", target_feature = "aes")
+    ))]
     pub(crate) fn available() -> Option<Clmul> {
         Some(Clmul::new())
+    }
+
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+        all(target_arch = "aarch64", target_feature = "aes")
+    )))]
+    pub(crate) use runtime::{available, portable_forced};
+
+    /// The test override of the run-time selection, in builds that make
+    /// it.
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+        all(target_arch = "aarch64", target_feature = "aes")
+    )))]
+    mod runtime {
+        extern crate alloc;
+        extern crate std;
+        use super::Clmul;
+        use core::cell::Cell;
+
+        std::thread_local! {
+            static PORTABLE: Cell<bool> = const { Cell::new(false) };
+        }
+
+        pub(crate) fn available() -> Option<Clmul> {
+            Clmul::detect()
+        }
+
+        /// Whether [`portable`] is running on this thread.
+        pub(crate) fn portable_forced() -> bool {
+            PORTABLE.get()
+        }
+
+        /// Runs `f` with [`Clmul::detect`] answering `None` on this thread,
+        /// so that the product takes the portable base case on a CPU that
+        /// has the instruction. It can only take the instruction away, never
+        /// claim it.
+        pub(crate) fn portable<T>(f: impl FnOnce() -> T) -> T {
+            /// Restores the previous setting, even if `f` panics.
+            struct Restore(bool);
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    PORTABLE.set(self.0);
+                }
+            }
+            let _restore = Restore(PORTABLE.replace(true));
+            f()
+        }
+
+        /// The detection agrees with the standard library's, and the
+        /// override hides the instruction.
+        #[test]
+        fn detection_matches_std() {
+            #[cfg(target_arch = "x86_64")]
+            let has = std::arch::is_x86_feature_detected!("pclmulqdq");
+            #[cfg(target_arch = "aarch64")]
+            let has = std::arch::is_aarch64_feature_detected!("aes");
+            assert_eq!(available().is_some(), has);
+            // Cached: the same answer again.
+            assert_eq!(available().is_some(), has);
+            assert!(portable(|| available().is_none() && portable_forced()));
+            assert!(!portable_forced());
+            // Nested, and after a panic, the previous setting comes back.
+            assert!(portable(|| {
+                portable(|| ());
+                portable_forced()
+            }));
+            assert!(std::panic::catch_unwind(|| portable(|| panic!("in portable"))).is_err());
+            assert!(!portable_forced());
+        }
+
+        /// The override keeps the product off the kernel, and the tests
+        /// name it.
+        #[test]
+        fn portable_skips_the_kernel() {
+            assert!(portable(|| {
+                !super::kernel_runs() && super::super::selected_base_case() == "dispatch-portable"
+            }));
+        }
+
+        /// The scratch covers both base cases, and is `None` where either
+        /// size overflows.
+        #[test]
+        fn scratch_covers_both_base_cases() {
+            use crate::{karatsuba, toom};
+            let large = [
+                usize::MAX >> 6,
+                usize::MAX >> 2,
+                usize::MAX >> 1,
+                usize::MAX,
+            ];
+            for n in (0..2000).chain(large) {
+                let x = karatsuba::pieces_scratch_words::<Clmul>(n);
+                let y = toom::pieces_scratch_words(n);
+                let want = match (x, y) {
+                    (Some(x), Some(y)) => Some(x.max(y)),
+                    _ => None,
+                };
+                assert_eq!(super::super::pieces_scratch_words(n), want, "n = {n}");
+            }
+            // Both orders occur: the base cases need the same at 8 words,
+            // and the portable one more at the HQC and BIKE lengths.
+            let both = |n| {
+                (
+                    karatsuba::pieces_scratch_words::<Clmul>(n).unwrap(),
+                    toom::pieces_scratch_words(n).unwrap(),
+                )
+            };
+            assert_eq!(both(8).0, both(8).1);
+            assert!(both(277).0 < both(277).1);
+        }
+
+        /// `Ring::mul`, `mul_acc` and `invert` give the same results over
+        /// both base cases.
+        #[test]
+        fn base_cases_agree_through_the_ring() {
+            use crate::Ring;
+            use alloc::{vec, vec::Vec};
+            let mut state = 0x4528_21e6_38d0_1377u64;
+            let mut next = || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state
+            };
+            for r in [1, 63, 64, 65, 83, 127, 1000, 1281, 1795, 4096, 12323, 17669] {
+                let ring = Ring::new(r).unwrap();
+                let w = ring.words();
+                let a: Vec<u64> = (0..w).map(|_| next()).collect();
+                let b: Vec<u64> = (0..w).map(|_| next()).collect();
+                let c: Vec<u64> = (0..w).map(|_| next()).collect();
+                let mut scratch = vec![0; ring.invert_scratch_words()];
+                let mut run = || {
+                    let mut product = vec![0; w];
+                    ring.mul(&mut product, &a, &b, &mut scratch).unwrap();
+                    let mut sum = c.clone();
+                    ring.mul_acc(&mut sum, &a, &b, &mut scratch).unwrap();
+                    let mut inverse = vec![0; w];
+                    let invertible = ring.invert(&mut inverse, &a, &mut scratch);
+                    (product, sum, inverse, invertible)
+                };
+                let selected = run();
+                let portable = portable(&mut run);
+                assert_eq!(selected, portable, "r = {r}");
+            }
+        }
     }
 
     fn next(state: &mut u64) -> u64 {

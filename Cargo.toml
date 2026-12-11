@@ -15,6 +15,17 @@ keywords = ["gf2", "quasi-cyclic", "hqc", "bike", "constant-time"]
 [dependencies]
 zeroize = { version = "1.8", default-features = false }
 
+# Run-time detection of the carry-less multiply, on the targets where the
+# crate can make it (the condition of the `clmul` module in src/lib.rs,
+# without its target features and cfg). Narrowing it by target feature or
+# by `qc_ring_backend` would follow RUSTFLAGS, which rustdoc does not get:
+# doc tests and docs would then build without the dependency. Builds that
+# select the base case at compile time, or force the portable one, do not
+# use it, and Cargo may say so. 0.3.2 is the first version that requires
+# both FEAT_AES and FEAT_PMULL for `aes` on AArch64 Linux.
+[target.'cfg(any(all(target_arch = "x86_64", not(any(target_os = "none", target_os = "uefi", target_env = "sgx"))), all(target_arch = "aarch64", target_pointer_width = "64", any(target_os = "linux", target_os = "android"))))'.dependencies]
+cpufeatures = "0.3.2"
+
 [lints.clippy]
 as_conversions = "warn"
 borrow_as_ptr = "warn"
@@ -54,6 +65,8 @@ unreachable_pub = "warn"
 # needs one instruction to set the AArch64 DIT bit.
 unsafe_code = "deny"
 unused_lifetimes = "warn"
+# `--cfg qc_ring_backend="portable"` forces the portable base case.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(qc_ring_backend, values("portable"))'] }
 unused_qualifications = "warn"
 
 # Examples are not tested by default; this makes `cargo test` run the unit
