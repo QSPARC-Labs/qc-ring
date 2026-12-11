@@ -8,7 +8,7 @@ license = "Apache-2.0 OR MIT"
 repository = "https://github.com/QSPARC-Labs/qc-ring"
 readme = "README.md"
 # Ship only what users need; the checks in ct/ and CI stay in the repository.
-include = ["/src", "/tests", "/examples", "/README.md", "/CHANGELOG.md", "/SECURITY.md", "/LICENSE-APACHE", "/LICENSE-MIT"]
+include = ["/src", "/tests", "/examples", "/README.md", "/CHANGELOG.md", "/SECURITY.md", "/LICENSE-APACHE", "/LICENSE-MIT", "/clippy.toml"]
 categories = ["cryptography", "no-std", "mathematics"]
 keywords = ["gf2", "quasi-cyclic", "hqc", "bike", "constant-time"]
 
@@ -27,6 +27,7 @@ zeroize = { version = "1.8", default-features = false }
 cpufeatures = "0.3.2"
 
 [lints.clippy]
+allow_attributes_without_reason = "warn"
 as_conversions = "warn"
 borrow_as_ptr = "warn"
 cast_lossless = "warn"
@@ -35,6 +36,7 @@ cast_possible_wrap = "warn"
 cast_precision_loss = "warn"
 cast_sign_loss = "warn"
 checked_conversions = "warn"
+doc_markdown = "warn"
 implicit_saturating_sub = "warn"
 integer_division_remainder_used = "warn"
 manual_assert = "warn"
@@ -46,12 +48,14 @@ must_use_candidate = "warn"
 needless_range_loop = "allow"
 ptr_as_ptr = "warn"
 redundant_closure_for_method_calls = "warn"
+redundant_clone = "warn"
 ref_as_ptr = "warn"
 return_self_not_must_use = "warn"
 semicolon_if_nothing_returned = "warn"
 trivially_copy_pass_by_ref = "warn"
 std_instead_of_alloc = "warn"
 std_instead_of_core = "warn"
+undocumented_unsafe_blocks = "warn"
 unwrap_used = "warn"
 
 [lints.rust]

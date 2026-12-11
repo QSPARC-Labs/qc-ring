@@ -4,7 +4,7 @@
 //! are public, so the sequence of operations is the same for all operand
 //! values.
 
-use core::hint::black_box;
+use core::hint;
 use zeroize::Zeroize;
 
 /// Operand length, in 64-bit words, at or below which the schoolbook base
@@ -263,7 +263,10 @@ fn add_halves(s: &mut [u64], x0: &[u64], x1: &[u64], last: u64) {
         all(target_arch = "x86_64", target_feature = "pclmulqdq"),
         all(target_arch = "aarch64", target_feature = "aes")
     ),
-    allow(dead_code)
+    allow(
+        dead_code,
+        reason = "unused when the build selects the carry-less multiply"
+    )
 )]
 pub(crate) fn schoolbook(out: &mut [u64], a: &[u64], b: &[u64], last: u64) {
     match a.len() {
@@ -289,7 +292,7 @@ pub(crate) fn schoolbook(out: &mut [u64], a: &[u64], b: &[u64], last: u64) {
 /// the row loop carries no dependency, so the compiler can unroll and
 /// vectorize it.
 ///
-/// Each mask passes through [`black_box`], so the optimizer cannot see that
+/// Each mask passes through [`hint::black_box`], so the optimizer cannot see that
 /// it is all zeros or all ones and turn the masked XOR back into a branch or
 /// a conditional select. The masked words are not barriered: once the mask is
 /// opaque there is nothing left to specialize on, and a barrier per word
@@ -307,7 +310,7 @@ fn schoolbook_n<const N: usize>(out: &mut [u64], a: &[u64], b: &[u64], last: u64
     for i in 0..N {
         let x = if i == N - 1 { a[i] & last } else { a[i] };
         for (k, m) in masks.iter_mut().enumerate() {
-            *m = black_box(0u64.wrapping_sub((x >> k) & 1));
+            *m = hint::black_box(0u64.wrapping_sub((x >> k) & 1));
         }
         for (k, &m) in masks.iter().enumerate() {
             // (bz[j] >> 1) >> (63 - k) is bz[j] >> (64 - k) without the
@@ -440,7 +443,7 @@ fn karatsuba32<const H: usize>(out: &mut [u32], a: &[u32], b: &[u32]) {
 ///
 /// Each mask is made by shifting bit `k` of `a_i` to the sign bit and
 /// spreading it with an arithmetic shift, two instructions, and passes
-/// through [`black_box`], as in the 64-bit base case.
+/// through [`hint::black_box`], as in the 64-bit base case.
 #[cfg(not(target_pointer_width = "64"))]
 #[inline(always)]
 #[allow(
@@ -456,7 +459,7 @@ fn comb<const M: usize>(out: &mut [u32], a: &[u32], b: &[u32]) {
     let acc = halves.as_flattened_mut();
     for k in (0..32).rev() {
         for i in 0..M {
-            let mask = black_box((((a[i] << (31 - k)) as i32) >> 31) as u32);
+            let mask = hint::black_box((((a[i] << (31 - k)) as i32) >> 31) as u32);
             for j in 0..M {
                 acc[i + j] ^= b[j] & mask;
             }
