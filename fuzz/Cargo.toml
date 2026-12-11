@@ -1,0 +1,51 @@
+[package]
+name = "qc-ring-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "cargo-fuzz targets: check qc-ring against references on fuzzer-chosen ring lengths and operands"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+qc-ring = { path = ".." }
+
+# Not part of the qc-ring workspace.
+[workspace]
+
+[[bin]]
+name = "mul"
+path = "fuzz_targets/mul.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "square"
+path = "fuzz_targets/square.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "invert"
+path = "fuzz_targets/invert.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bytes"
+path = "fuzz_targets/bytes.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "lengths"
+path = "fuzz_targets/lengths.rs"
+test = false
+doc = false
+bench = false

@@ -1,0 +1,36 @@
+# CodeQL static analysis of the Rust code, with results in the repository's
+# code scanning alerts. Rust supports only build mode none, and needs
+# rustup and cargo:
+# https://docs.github.com/en/code-security/reference/code-scanning/codeql/build-options-for-compiled-languages
+name: codeql
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "53 4 * * 1"
+
+permissions: {}
+
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # Uploads the results to code scanning.
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The pinned toolchain, with the standard library sources that
+      # rust-analyzer, which the extractor runs, reads.
+      - run: rustup toolchain install --profile minimal --component rust-src
+      - uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          languages: rust
+          build-mode: none
+      - uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          category: /language:rust

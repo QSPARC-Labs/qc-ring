@@ -1,0 +1,34 @@
+# Dependabot: weekly updates of the Cargo dependencies and the pinned
+# actions, one grouped pull request per ecosystem. Action pins stay full
+# commit SHAs; Dependabot updates the SHA and its version comment together.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    # The crate and the separate workspaces that depend on it, so that
+    # their lock files stay in step for --locked builds.
+    directories:
+      - /
+      - /ct/checkct
+      - /ct/memcheck
+      - /ct/qemu
+      - /fuzz
+    schedule:
+      interval: weekly
+    groups:
+      cargo:
+        patterns: ["*"]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+
+  # The ClusterFuzzLite base image, pinned by digest. It is rebuilt daily,
+  # so monthly is enough.
+  - package-ecosystem: docker
+    directory: /.clusterfuzzlite
+    schedule:
+      interval: monthly

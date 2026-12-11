@@ -1,0 +1,154 @@
+# Release: on a version tag, test and package the crate and sign its
+# provenance (package.yml), publish it to crates.io with Trusted Publishing,
+# and create the GitHub release. See RELEASING.md.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+# One release run per tag at a time; a second waits instead of racing.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    # The union of what package.yml's jobs need.
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    # A reusable workflow is read from the same commit, so ./ cannot load
+    # anything else; actionlint does not accept the newer $/ form yet.
+    uses: ./.github/workflows/package.yml # zizmor: ignore[self-repository]
+
+  # Decides whether to publish, without any credential. Already on
+  # crates.io with the attested checksum: skip. With another checksum:
+  # fail. Absent: package the tagged tree again without building it
+  # (--no-verify; package.yml tested it) and require the result to be byte
+  # for byte the attested .crate.
+  preflight:
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      publish: ${{ steps.published.outputs.publish }}
+    env:
+      CRATE: ${{ needs.package.outputs.crate }}
+      SHA256: ${{ needs.package.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check crates.io
+        id: published
+        run: |
+          cksum=$(bash .github/scripts/crates-io-checksum.sh "${GITHUB_REF_NAME#v}")
+          if [ -z "$cksum" ]; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          elif [ "$cksum" = "$SHA256" ]; then
+            echo "already on crates.io with the attested checksum"
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "crates.io has checksum $cksum, the attested .crate $SHA256"
+            exit 1
+          fi
+      - if: steps.published.outputs.publish == 'true'
+        run: rustup toolchain install --profile minimal
+      - name: Check the package matches the attested .crate
+        if: steps.published.outputs.publish == 'true'
+        run: |
+          cargo package --locked --no-verify
+          echo "$SHA256  target/package/$CRATE" | sha256sum -c
+
+  # crates.io Trusted Publishing: a short-lived token in exchange for
+  # GitHub's OIDC token, no stored secret: https://crates.io/docs/trusted-publishing
+  #
+  # id-token: write cannot be narrowed further: the crates.io token must be
+  # used in the job that obtains it, so minting and cargo publish share
+  # this job. cargo cannot upload a prebuilt .crate; cargo publish packages
+  # the tagged tree again after the preflight compared that packaging with
+  # the attested .crate. That holds because the tagged tree (reviewed, on
+  # main, under a protected tag) is trusted not to carry Cargo
+  # configuration that changes packaging between the two runs. The index
+  # check at the end confirms the bytes crates.io serves.
+  publish:
+    needs: [package, preflight]
+    if: needs.preflight.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      # The OIDC token that crates.io exchanges for a publish token.
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --profile minimal
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
+      - run: cargo publish --locked --no-verify
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+      # cargo publish waits for the index, but a CDN may lag behind it.
+      - name: Check the published checksum
+        env:
+          SHA256: ${{ needs.package.outputs.sha256 }}
+        run: |
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            cksum=$(bash .github/scripts/crates-io-checksum.sh "${GITHUB_REF_NAME#v}")
+            if [ -n "$cksum" ]; then
+              break
+            fi
+            echo "not in the index yet, attempt $attempt"
+            sleep 30
+          done
+          if [ "$cksum" != "$SHA256" ]; then
+            echo "crates.io checksum '$cksum', the attested .crate $SHA256"
+            exit 1
+          fi
+
+  # Created once, with all assets: gh uploads them to a draft and publishes
+  # it only when all are there, deleting the draft if an upload fails. If a
+  # release or draft for the tag already exists, this fails; see
+  # RELEASING.md.
+  release:
+    needs: [package, preflight, publish]
+    # Runs after a publish, or when the preflight found the attested .crate
+    # already on crates.io and publish was skipped.
+    if: >-
+      !cancelled() && needs.preflight.result == 'success'
+      && (needs.publish.result == 'success' || needs.publish.result == 'skipped')
+    runs-on: ubuntu-latest
+    permissions:
+      # Creates the release and uploads its assets.
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.package.outputs.package-id }},${{ needs.package.outputs.provenance-id }}
+          merge-multiple: true
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CRATE: ${{ needs.package.outputs.crate }}
+          SHA256: ${{ needs.package.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          echo "$SHA256  $CRATE" | sha256sum -c
+          # Every release, drafts included: the tag endpoint does not show
+          # drafts, such as one left by a cancelled gh release create.
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+            --jq '.[] | [.tag_name, .draft] | @tsv' > releases.tsv
+          if awk -F '\t' -v tag="$GITHUB_REF_NAME" '$1 == tag { found = 1 } END { exit !found }' releases.tsv; then
+            echo "a release or draft for $GITHUB_REF_NAME already exists; see 'When a release fails' in RELEASING.md"
+            exit 1
+          fi
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "$GITHUB_REF_NAME" --notes-file notes.md \
+            "$CRATE" "$CRATE.sigstore.json" "$CRATE.intoto.jsonl"
