@@ -16,9 +16,14 @@ env:
   RUSTFLAGS: -Dwarnings
 
 jobs:
-  # Pinned toolchain from rust-toolchain.toml.
+  # Pinned toolchain from rust-toolchain.toml. The default build selects
+  # the carry-less multiply at run time on x86-64, and the tests check that
+  # it did (QC_RING_EXPECT_BASE_CASE, see selected_base_case_is_expected in
+  # src/lib.rs).
   check:
     runs-on: ubuntu-latest
+    env:
+      QC_RING_EXPECT_BASE_CASE: dispatch-clmul
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -33,8 +38,10 @@ jobs:
         env:
           RUSTDOCFLAGS: -Dwarnings
 
-  # The carry-less multiply base case: PCLMULQDQ on x86-64, and PMULL on
-  # Apple silicon, where the aes target feature is on by default.
+  # The carry-less multiply base case selected at compile time: PCLMULQDQ
+  # on x86-64, and PMULL on Apple silicon, where the aes target feature is
+  # on by default. On AArch64 Linux, PMULL selected at run time: the runner
+  # must report it, and the tests check that the product ran the kernel.
   clmul:
     name: clmul (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -44,10 +51,33 @@ jobs:
         include:
           - os: ubuntu-latest
             rustflags: -Dwarnings -C target-feature=+pclmulqdq
+            base: static
           - os: macos-latest
             rustflags: -Dwarnings
+            base: static
+          - os: ubuntu-24.04-arm
+            rustflags: -Dwarnings
+            base: dispatch-clmul
     env:
       RUSTFLAGS: ${{ matrix.rustflags }}
+      QC_RING_EXPECT_BASE_CASE: ${{ matrix.base }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: matrix.base == 'dispatch-clmul'
+        run: grep -q -w pmull /proc/cpuinfo || { echo "this runner has no PMULL"; exit 1; }
+      - run: rustup toolchain install
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked --all-targets
+      - run: cargo test --locked --release --all-targets
+
+  # The portable base case on every CPU, forced with a cfg.
+  portable:
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: -Dwarnings --cfg qc_ring_backend="portable"
+      QC_RING_EXPECT_BASE_CASE: portable
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -106,10 +136,16 @@ jobs:
   # Line coverage of src/, measured with cargo-llvm-cov over every test
   # target (--all-targets: unit, integration and example tests) in the debug
   # profile. Each build must cover 100% of the lines it compiles: the
-  # portable build (which has toom.rs and no clmul.rs) and the PCLMULQDQ
-  # build (which has clmul.rs). They use separate target directories, so
-  # their profiles cannot mix, and a check after each run fails if its
-  # report does not list the expected files. Debug, not release: in release
+  # default build (run-time selection, which has clmul.rs, toom.rs and
+  # karatsuba.rs; the runner's CPU must have PCLMULQDQ, and the tests force
+  # the portable fallback on one thread to cover it), the forced portable
+  # build (toom.rs and karatsuba.rs, no clmul.rs) and the PCLMULQDQ build
+  # (compile-time selection, which has clmul.rs). They use separate target
+  # directories, so their profiles cannot mix. Each run proves its mode: a
+  # test fails unless the build selects the base case in
+  # QC_RING_EXPECT_BASE_CASE, and a check after the run fails if the report
+  # lacks the expected files, or the function only that mode compiles
+  # (Clmul::detect for run-time selection, Clmul::new for compile time). Debug, not release: in release
   # builds small functions are inlined across crates, and llvm-cov can then
   # take their counts from a test binary that never calls them. Codecov
   # merges the two uploads; it only reports, and cannot fail the job.
@@ -123,6 +159,18 @@ jobs:
       - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: cargo-llvm-cov@0.9.1
+      - name: Coverage, default build
+        run: |
+          grep -q -w pclmulqdq /proc/cpuinfo || { echo "this runner has no PCLMULQDQ"; exit 1; }
+          cargo llvm-cov --locked --all-targets --fail-under-lines 100 --lcov --output-path default.info \
+            || { echo "default build: line coverage below 100% or a test failed"; exit 1; }
+          for f in clmul toom karatsuba; do
+            grep -q "/src/$f\\.rs$" default.info || { echo "default report lacks src/$f.rs"; exit 1; }
+          done
+          grep -q '^FN:.*5Clmul6detect' default.info || { echo "default report lacks Clmul::detect"; exit 1; }
+          if grep -q '^FN:.*5Clmul3new' default.info; then echo "default report has Clmul::new"; exit 1; fi
+        env:
+          QC_RING_EXPECT_BASE_CASE: dispatch-clmul
       - name: Coverage, portable build
         run: |
           cargo llvm-cov --locked --all-targets --fail-under-lines 100 --lcov --output-path portable.info \
@@ -130,18 +178,25 @@ jobs:
           grep -q '/src/toom\.rs$' portable.info || { echo "portable report lacks src/toom.rs"; exit 1; }
           grep -q '/src/karatsuba\.rs$' portable.info || { echo "portable report lacks src/karatsuba.rs"; exit 1; }
           if grep -q '/src/clmul\.rs$' portable.info; then echo "portable report has src/clmul.rs"; exit 1; fi
+        env:
+          RUSTFLAGS: -Dwarnings --cfg qc_ring_backend="portable"
+          QC_RING_EXPECT_BASE_CASE: portable
+          CARGO_LLVM_COV_TARGET_DIR: ${{ github.workspace }}/target/llvm-cov-portable
       - name: Coverage, PCLMULQDQ build
         run: |
           cargo llvm-cov --locked --all-targets --fail-under-lines 100 --lcov --output-path clmul.info \
             || { echo "PCLMULQDQ build: line coverage below 100% or a test failed"; exit 1; }
           grep -q '/src/clmul\.rs$' clmul.info || { echo "PCLMULQDQ report lacks src/clmul.rs"; exit 1; }
+          grep -q '^FN:.*5Clmul3new' clmul.info || { echo "PCLMULQDQ report lacks Clmul::new"; exit 1; }
+          if grep -q '^FN:.*5Clmul6detect' clmul.info; then echo "PCLMULQDQ report has Clmul::detect"; exit 1; fi
         env:
           RUSTFLAGS: -Dwarnings -C target-feature=+pclmulqdq
+          QC_RING_EXPECT_BASE_CASE: static
           CARGO_LLVM_COV_TARGET_DIR: ${{ github.workspace }}/target/llvm-cov-clmul
       - uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         continue-on-error: true
         with:
-          files: portable.info,clmul.info
+          files: default.info,portable.info,clmul.info
           token: ${{ secrets.CODECOV_TOKEN }}
           fail_ci_if_error: false
 
@@ -194,7 +249,9 @@ jobs:
 
   # No branch or memory address that depends on an operand.
   memcheck:
-    name: memcheck (${{ matrix.target }}${{ matrix.features && format(' {0}', matrix.features) || '' }})
+    # The names of the first entry and of the i686 one are required checks:
+    # keep them.
+    name: memcheck (${{ matrix.target }}${{ matrix.label && format(' {0}', matrix.label) || '' }})
     # Pinned to Ubuntu 24.04 (Valgrind 3.22): Valgrind 3.26 on 26.04 stops
     # with SIGILL in its 32-bit calloc, and some 26.04 runner images lack
     # the Ubuntu package sources.
@@ -203,13 +260,26 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # The default build, run-time selection: the kernel must run under
+          # Valgrind.
           - target: x86_64-unknown-linux-gnu
-          # The carry-less multiply base case, legacy and VEX encodings.
+            base: dispatch
+          # Compile-time selection, legacy and VEX encodings.
           - target: x86_64-unknown-linux-gnu
-            features: +pclmulqdq
+            label: +pclmulqdq
+            base: clmul
+            rustflags: -C target-feature=+pclmulqdq
           - target: x86_64-unknown-linux-gnu
-            features: +avx2,+pclmulqdq
+            label: +avx2,+pclmulqdq
+            base: clmul
+            rustflags: -C target-feature=+avx2,+pclmulqdq
           - target: i686-unknown-linux-gnu
+            base: portable
+          # The portable base case on x86-64, forced.
+          - target: x86_64-unknown-linux-gnu
+            label: portable
+            base: portable
+            rustflags: --cfg qc_ring_backend="portable"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -221,14 +291,17 @@ jobs:
           sudo apt-get install -y valgrind gcc-multilib libc6-dbg libc6-dbg:i386
       - run: rustup toolchain install
       - run: rustup target add ${{ matrix.target }}
-      - run: ct/check-memcheck.sh ${{ matrix.target }} ${{ matrix.features && 'clmul' || 'portable' }}
+      - run: ct/check-memcheck.sh ${{ matrix.target }} ${{ matrix.base }}
         env:
-          RUSTFLAGS: -Dwarnings ${{ matrix.features && format('-C target-feature={0}', matrix.features) || '' }}
+          RUSTFLAGS: -Dwarnings ${{ matrix.rustflags }}
 
   # Every instruction of the x86-64 library with the carry-less multiply base
   # case is on Intel's data operand independent timing list, apart from
-  # control flow. Legacy encoding only: with AVX the compiler also emits
-  # VMOVUPS, VMOVAPS and VXORPS, which are not on the list.
+  # control flow, for the default build (run-time selection, without the
+  # code that runs only on CPUs without PCLMULQDQ, and with CPUID only in the
+  # feature detection) and the +pclmulqdq build. Legacy encoding only: with
+  # AVX the compiler also emits VMOVUPS, VMOVAPS and VXORPS, which are not
+  # on the list.
   doit:
     runs-on: ubuntu-latest
     steps:
@@ -237,12 +310,14 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install
       - run: rustup component add llvm-tools
-      - run: ct/check-doit.sh +pclmulqdq
+      - run: ct/check-doit.sh default +pclmulqdq
 
   # BINSEC, through cargo-checkct, on the compiled code for Cortex-M3, RV32I
-  # and x86-64 with PCLMULQDQ: no branch, memory address, or multiply or
-  # divide operand that depends on a secret input. The action only installs binsec (cached
-  # across runs) and cargo-checkct.
+  # and x86-64: no branch, memory address, or multiply or divide operand
+  # that depends on a secret input. On x86-64 it checks the default build
+  # with PCLMULQDQ reported and with it absent, and the +pclmulqdq build (see
+  # the script). The action only installs binsec (cached across runs) and
+  # cargo-checkct.
   checkct:
     runs-on: ubuntu-24.04
     steps:
