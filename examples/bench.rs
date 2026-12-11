@@ -1,9 +1,11 @@
-//! Rough timing of `Ring::mul` and `Ring::invert`; not a rigorous benchmark.
+//! Rough timing of `Ring::mul`, `Ring::invert` and `Ring::square_n`; not a
+//! rigorous benchmark.
 //!
-//! Run with `cargo run --release --example bench [invert] [r ...]`. With no
-//! lengths it times `mul` at the HQC ring lengths, or `invert` at the BIKE
-//! ring lengths. Prints the median of 201 runs, after 20 untimed ones, and
-//! the scratch size in bytes. Timings are comparable only between runs on the same machine.
+//! Run with `cargo run --release --example bench [invert | square_n] [r ...]`.
+//! With no lengths it times `mul` at the HQC ring lengths, or `invert` or
+//! `square_n` (with `n = r / 2`) at the BIKE ring lengths. Prints the
+//! median of 201 runs, after 20 untimed ones, and the scratch size in
+//! bytes. Timings are comparable only between runs on the same machine.
 
 #![allow(
     clippy::integer_division_remainder_used,
@@ -16,7 +18,8 @@ use std::time::Instant;
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let invert = args.first().is_some_and(|a| a == "invert");
-    if invert {
+    let square_n = args.first().is_some_and(|a| a == "square_n");
+    if invert || square_n {
         args.remove(0);
     }
     let lengths: Vec<usize> = args
@@ -25,7 +28,7 @@ fn main() {
         .collect();
     let rs = if !lengths.is_empty() {
         lengths
-    } else if invert {
+    } else if invert || square_n {
         vec![12323, 24659, 40973]
     } else {
         vec![17669, 35851, 57637]
@@ -46,6 +49,8 @@ fn main() {
         let mut out = vec![0u64; w];
         let scratch_words = if invert {
             ring.invert_scratch_words()
+        } else if square_n {
+            0
         } else {
             ring.scratch_words()
         };
@@ -58,6 +63,8 @@ fn main() {
             if invert {
                 let invertible = ring.invert(&mut out, &a, &mut scratch);
                 core::hint::black_box(invertible.expect("lengths match"));
+            } else if square_n {
+                ring.square_n(&mut out, &a, r / 2).expect("lengths match");
             } else {
                 ring.mul(&mut out, &a, &b, &mut scratch)
                     .expect("lengths match");

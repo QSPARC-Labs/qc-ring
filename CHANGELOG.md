@@ -11,11 +11,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   enables it: PCLMULQDQ on x86-64 (`-C target-feature=+pclmulqdq` or a
   `-C target-cpu` that has it) and PMULL on AArch64 (the `aes` target
   feature, on by default for `aarch64-apple-darwin`). On x86-64, `mul` is
-  about 31 to 39 times faster and `invert` 12 to 17 times. This base case
+  about 31 to 39 times faster and `invert` 16 to 21 times. This base case
   is the crate's only `unsafe` code.
 - HQC and BIKE examples in the crate docs.
 
 ### Changed
+- `Ring::square_n` gathers each output word from its source bits for odd
+  `r`, instead of moving bits one at a time. At the BIKE lengths with
+  `n = r / 2` it is 1.9 to 2.3 times faster on x86-64 and takes 1.6 to 1.9
+  times fewer instructions on RV32I and Cortex-M3. `Ring::invert` squares
+  repeatedly for exponents below 8. In paired runs of the old and new code
+  on one x86-64 CPU with PCLMULQDQ, the median of `invert` went from 230,
+  585 and 1150 us to 172, 466 and 931 us at the BIKE lengths, 19% to 25%
+  less. On RV32I and Cortex-M3 it takes 3% to 5% fewer instructions, and
+  on x86-64 without the carry-less multiply the change is within noise.
 - `Ring::mul` and `Ring::mul_acc` need about 55% less scratch: 26.7 KB
   instead of 58.1 KB at r = 57637 on 32-bit targets ([#8]).
   `Ring::invert_scratch_words` shrinks by the same amount.
@@ -30,6 +39,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Time every operation for the portable and PCLMULQDQ builds on x86-64,
   with and without cache eviction: no leak detected, and every control
   behaved as expected (see the crate documentation).
+- Check the new `square_n` and `invert` with Memcheck, BINSEC and timing
+  tests, including a planted branch in the gather, which both tools
+  reported.
 - The timing harness stages inputs the same way for both classes and sets
   DIT explicitly on AArch64. The Memcheck, BINSEC and CI timing checks
   fail when the expected base case, entry points or controls are missing.

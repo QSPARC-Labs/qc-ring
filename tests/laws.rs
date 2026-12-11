@@ -178,6 +178,71 @@ fn powers_of_two_match_products() {
     }
 }
 
+/// `a` squared `n` times with `Ring::square`.
+fn repeated_squares(ring: &Ring, a: &[u64], n: usize) -> Vec<u64> {
+    let mut x = clean(ring, a);
+    let mut t = vec![0u64; ring.words()];
+    for _ in 0..n {
+        ring.square(&mut t, &x).unwrap();
+        x.copy_from_slice(&t);
+    }
+    x
+}
+
+/// `square_n` takes the gather path for odd `r` and the scatter path for
+/// even `r`. Check both against the oracle and repeated squaring for every
+/// `r` up to 300, with dirty padding and exponents at the edges.
+#[test]
+fn square_n_for_every_small_length() {
+    let mut state = 0x5eed_0004;
+    for r in 1..=300 {
+        let ring = Ring::new(r).unwrap();
+        let a = dirty(&ring, &mut state);
+        for n in [0, 1, 2, 3, 7, 8, 63, 64, r - 1, r, r + 1] {
+            let got = square_n(&ring, &a, n);
+            assert_eq!(got, repeated_squares(&ring, &a, n), "r = {r}, n = {n}");
+            assert_eq!(got, square_n_oracle(r, &a, n), "oracle, r = {r}, n = {n}");
+        }
+        for n in [usize::MAX / 2 + 1, usize::MAX - 1, usize::MAX] {
+            let got = square_n(&ring, &a, n);
+            assert_eq!(got, square_n_oracle(r, &a, n), "r = {r}, n = {n}");
+        }
+    }
+}
+
+/// At r = 1 and r = 2 a random element can be 0 or 1, which every power
+/// leaves fixed. Check 1 at r = 1 and x at r = 2, with dirty padding.
+#[test]
+fn square_n_of_nonzero_elements_at_r_1_and_2() {
+    let one = Ring::new(1).unwrap();
+    let two = Ring::new(2).unwrap();
+    for n in [0, 1, 2, 3, usize::MAX] {
+        assert_eq!(square_n(&one, &[u64::MAX], n), [1], "r = 1, n = {n}");
+        // x^(2^n) is x for n = 0 and x^2 = 1 for n >= 1.
+        let want = if n == 0 { 0b10 } else { 1 };
+        assert_eq!(square_n(&two, &[!1], n), [want], "r = 2, n = {n}");
+    }
+}
+
+/// The BIKE lengths, including the exponents of the `invert` chain for
+/// r = 12323 and the threshold where it stops squaring repeatedly.
+#[test]
+fn square_n_at_bike_lengths() {
+    let mut state = 0x5eed_0005;
+    for r in [12323, 24659, 40973] {
+        let ring = Ring::new(r).unwrap();
+        let a = dirty(&ring, &mut state);
+        for n in 0..=10 {
+            let got = square_n(&ring, &a, n);
+            assert_eq!(got, repeated_squares(&ring, &a, n), "r = {r}, n = {n}");
+        }
+        for n in [6160, r - 2, r - 1, r, usize::MAX] {
+            let got = square_n(&ring, &a, n);
+            assert_eq!(got, square_n_oracle(r, &a, n), "r = {r}, n = {n}");
+        }
+    }
+}
+
 #[test]
 fn bytes_round_trip_with_padding() {
     let mut state = 0x5eed_0003;

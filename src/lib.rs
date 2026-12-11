@@ -156,8 +156,8 @@
 //! | 40973 | 20.4 M | 23.0 M | 1204 B | 1240 B | 18912 B |
 //! | 57637 | 33.5 M | 37.5 M | 1236 B | 1232 B | 26720 B |
 //!
-//! `invert` takes 66.1 M (RV32I) and 74.0 M (Cortex-M3) instructions at
-//! r = 12323, and 432 M and 488 M at r = 40973.
+//! `invert` takes 62.8 M (RV32I) and 70.5 M (Cortex-M3) instructions at
+//! r = 12323, and 419 M and 475 M at r = 40973.
 //!
 //! These are instruction counts, not cycles: QEMU does not model the
 //! pipeline or memory of a real core.
@@ -185,7 +185,7 @@
 //!
 //! Median time per call on x86-64 (Intel Core Ultra 5 238V, Rust 1.100.1,
 //! one core pinned, 2026-12-10), from `examples/bench.rs`
-//! (`taskset -c 2 cargo run --release --example bench -- [invert] r...`,
+//! (`taskset -c 2 cargo run --release --example bench -- [invert | square_n] r...`,
 //! with `RUSTFLAGS="-C target-feature=+pclmulqdq"` for the second column);
 //! medians of repeated runs differed by up to 4%:
 //!
@@ -198,14 +198,34 @@
 //! | 40973 | 925 us | 27.7 us |
 //! | 57637 | 1.48 ms | 48.0 us |
 //!
-//! `invert` takes 0.24, 0.59 and 1.17 ms at r = 12323, 24659 and 40973 with
-//! PCLMULQDQ, against 2.77, 9.41 and 19.4 ms without; most of what remains
-//! is `square_n`.
+//! `invert` takes 0.17, 0.47 and 0.93 ms at r = 12323, 24659 and 40973 with
+//! PCLMULQDQ, against 2.71, 9.24 and 19.2 ms without; with PCLMULQDQ,
+//! `square_n` is about 30% to 40% of it.
+//!
+//! ## Powers of two
+//!
+//! [`Ring::square_n`] permutes coefficients: for odd `r`, coefficient `j`
+//! of `a^(2^n)` is coefficient `j 2^-n mod r` of `a`, so each output word
+//! is gathered from its source bits and written once (Drucker, Gueron and
+//! Kostic, "Fast polynomial inversion for post quantum QC-MDPC
+//! cryptography", CSCML 2020). The source positions are computed by
+//! additions mod `r`, not stored. [`Ring::invert`] squares repeatedly
+//! instead for exponents below 8, where that is cheaper. Median time of
+//! `square_n` with `n = r / 2` (`examples/bench.rs square_n`, same machine
+//! and builds as above), and instructions under QEMU:
+//!
+//! | `r` | x86-64 | RV32I | Cortex-M3 |
+//! |---|---|---|---|
+//! | 12323 | 6.9 us | 260 k | 335 k |
+//! | 24659 | 14.6 us | 521 k | 668 k |
+//! | 40973 | 25.1 us | 868 k | 1.11 M |
+//!
+//! The time is the same with and without PCLMULQDQ.
 //!
 //! # Constant time
 //!
-//! The sequence of operations is designed to depend only on `r`, never on
-//! operand values: no branches, early exits, or memory indices derived from
+//! The sequence of operations is designed to depend only on `r` and, for
+//! [`Ring::square_n`], the public exponent `n`, never on operand values: no branches, early exits, or memory indices derived from
 //! operands, and no integer multiply or divide instructions, whose timing
 //! depends on their operands on some cores (such as Cortex-M3 and RV32I).
 //! The bit masks of the portable base cases and the result mask of
@@ -283,6 +303,11 @@
 //!     the earlier harness gave for the `+pclmulqdq` build does not appear
 //!     with the current one. Whether DOITM was set was not checked (reading
 //!     the MSR needs root).
+//!   - After `square_n` changed to gathering its output, `square_n` (zero,
+//!     dense and sparse) and `invert` (zero and sparse) were timed again in
+//!     the same setup: no leak detected in 14 runs, largest |t| 2.46. Their
+//!     `leak` controls were flagged (|t| 4,429 to 70,043 over 8 runs) and
+//!     their `null` controls stayed at or below |t| 2.27.
 //!   - AArch64: the evidence is the `timing-aarch64` CI job, which runs
 //!     every operation and mode on a GitHub macOS runner (the PMULL base
 //!     case) with DIT off and on; it has not yet been rerun on this code.
@@ -364,6 +389,13 @@ pub const WORD_BITS: usize = 64;
     reason = "evaluated at compile time, on constants"
 )]
 const MAX_SLICE_WORDS: usize = isize::MAX.unsigned_abs() / size_of::<u64>();
+
+/// [`Ring::invert`] computes `a^(2^k)` by squaring `k` times below this `k`
+/// and with [`Ring::square_n`] from it up, as Drucker, Gueron and Kostic
+/// do (CSCML 2020, Section 4). Measured at the BIKE lengths (Rust 1.100.1),
+/// one `square_n` cost as much as about 8 squarings on x86-64, 10 on RV32I
+/// and 11 on Cortex-M3.
+const REPEATED_SQUARING_BELOW: usize = 8;
 
 /// Errors returned by this crate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -618,11 +650,19 @@ impl Ring {
     /// Sets `out = a^(2^n) mod (x^r - 1)`, that is, `a` squared `n` times.
     ///
     /// In characteristic 2 this moves coefficient `i` to position
-    /// `i 2^n mod r`, so it costs `r` single-bit moves for any `n`, and
-    /// needs no scratch. The positions depend only on `r` and `n`, which
-    /// must be public. `out` and `a` must each have exactly [`Ring::words`]
-    /// words. Padding bits of `a` are ignored; padding bits of `out` are
-    /// cleared.
+    /// `i 2^n mod r`, and needs no scratch. For odd `r`, each output word is
+    /// gathered from its source bits and written once: `64 * words()`
+    /// single-bit reads, the padding positions of the last word included
+    /// and then cleared. For even `r`, where two coefficients can share a
+    /// position, each of the `r` coefficients is added at its position. The
+    /// cost does not depend on `n`, apart from computing `2^n mod r` or its
+    /// inverse once, on the order of `log2(n) log2(r)` additions. The
+    /// positions depend only on `r` and `n`, which must be public. At the
+    /// BIKE lengths one call cost about as much as 8 to 11 calls of
+    /// [`Ring::square`] (measured on x86-64, RV32I and Cortex-M3), so for
+    /// small `n` squaring repeatedly is faster. `out` and `a` must each
+    /// have exactly [`Ring::words`] words. Padding bits of `a` are ignored;
+    /// padding bits of `out` are cleared.
     ///
     /// # Errors
     ///
@@ -632,6 +672,11 @@ impl Ring {
         check_exact(Buffer::Out, out.len(), w)?;
         check_exact(Buffer::A, a.len(), w)?;
         let r = self.r;
+        if r & 1 == 1 {
+            power::frobenius_odd(out, a, r, n);
+            out[w - 1] &= self.last_mask;
+            return Ok(());
+        }
         let step = power::pow2_mod(n, r);
         out.fill(0);
         let mut target = 0;
@@ -716,7 +761,17 @@ impl Ring {
             // n >= 1, since r >= 3 here.
             let top = power::top_bit(n);
             for bit in (0..top).rev() {
-                self.square_n(t, out, k)?;
+                // t = out^(2^k), squaring k times while that is cheaper
+                // (see REPEATED_SQUARING_BELOW). k is public.
+                if k < REPEATED_SQUARING_BELOW {
+                    self.square(t, out)?;
+                    for _ in 1..k {
+                        self.square(u, t)?;
+                        t.copy_from_slice(u);
+                    }
+                } else {
+                    self.square_n(t, out, k)?;
+                }
                 self.mul(u, t, out, rest)?;
                 out.copy_from_slice(u);
                 k *= 2;
