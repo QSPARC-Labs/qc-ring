@@ -281,21 +281,32 @@
 //!   12323); a planted branch in `square_n` was reported. The same holds on
 //!   x86-64 with the PCLMULQDQ base case, in its SSE and VEX encodings
 //!   (`+pclmulqdq` and `+avx2,+pclmulqdq`); a planted branch on an operand
-//!   word in that base case was reported.
+//!   word in that base case was reported. It holds as well for the default
+//!   x86-64 build, which selects the base case at run time: Valgrind's CPU
+//!   reports PCLMULQDQ, and a Callgrind run confirms that the kernel
+//!   executed; a planted branch in the kernel was reported. The portable
+//!   base case on x86-64 is checked with `--cfg qc_ring_backend="portable"`.
 //! - **BINSEC** (`ct/check-checkct.sh`, through cargo-checkct), on the
 //!   compiled code for `thumbv7m-none-eabi`, `riscv32i-unknown-none-elf`
-//!   and `x86_64-unknown-linux-gnu` with PCLMULQDQ: with every element
-//!   input secret, no branch, memory address, or multiply or divide operand
-//!   depends on them, for `mul`, `mul_acc`, `square`, `square_n` and
-//!   `invert` at `r = 83` and `mul` at `r = 17669`. Planted branches in
-//!   `square` and in the Karatsuba recursion, and a planted multiply, were
-//!   reported on both 32-bit targets, and a planted branch in the
-//!   PCLMULQDQ base case on x86-64.
+//!   and `x86_64-unknown-linux-gnu`: with every element input secret, no
+//!   branch, memory address, or multiply or divide operand depends on them,
+//!   for `mul`, `mul_acc`, `square`, `square_n` and `invert` at `r = 83` and
+//!   `mul` at `r = 17669`. On x86-64 three builds are checked: the default
+//!   build with CPUID reporting PCLMULQDQ, where the analysis of each
+//!   product must reach a carry-less multiply of the kernel, the same build
+//!   with CPUID reporting nothing (the portable fallback), and
+//!   `+pclmulqdq`. Planted branches in `square` and in the Karatsuba
+//!   recursion, and a planted multiply, were reported on both 32-bit
+//!   targets, and a planted branch in the PCLMULQDQ base case on x86-64, in
+//!   the default and `+pclmulqdq` builds.
 //! - **Intel's DOIT list** (`ct/check-doit.sh`): every instruction of the
 //!   x86-64 library built with `+pclmulqdq` is on the list, apart from
-//!   jumps, calls and returns, which the checks above cover. Built with AVX
-//!   (`+avx2` or `-C target-cpu=native`), the compiler also moves and
-//!   zeroes data with VMOVUPS, VMOVAPS and VXORPS, which are not on the
+//!   jumps, calls and returns, which the checks above cover. The same holds
+//!   for the default build, leaving out the feature detection (CPUID, on no
+//!   data) and the code that runs only on CPUs without PCLMULQDQ, whose
+//!   portable base case uses ANDPD, ORPD and XORPD, not on the list. Built
+//!   with AVX (`+avx2` or `-C target-cpu=native`), the compiler also moves
+//!   and zeroes data with VMOVUPS, VMOVAPS and VXORPS, which are not on the
 //!   list, though their SSE forms are.
 //! - **Bare metal under QEMU** (`ct/check-qemu.sh`), on
 //!   `riscv32i-unknown-none-elf` and `thumbv7m-none-eabi`: the product is
