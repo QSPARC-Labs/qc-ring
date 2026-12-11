@@ -162,6 +162,9 @@ jobs:
       - run: rustup toolchain install
       - run: rustup component add llvm-tools
       - run: rustup target add ${{ matrix.target }}
+      # The harness is its own workspace, so the check job does not reach it.
+      - run: cargo fmt --manifest-path ct/qemu/Cargo.toml -- --check
+      - run: cargo clippy --manifest-path ct/qemu/Cargo.toml --locked --release --target ${{ matrix.target }} -- -D warnings
       - run: ct/check-qemu.sh ${{ matrix.target }}
 
   # No branch or memory address that depends on an operand.

@@ -97,7 +97,8 @@ fn other_operations(next: &mut impl FnMut() -> u64) {
         secret(&mut a);
         secret(&mut b);
         secret(&mut acc);
-        ring.mul_acc(&mut acc, &a, &b, &mut scratch).expect("lengths");
+        ring.mul_acc(&mut acc, &a, &b, &mut scratch)
+            .expect("lengths");
         ring.square(&mut out, &a).expect("lengths");
         ring.square_n(&mut out, &a, 77).expect("lengths");
         ring.store_bytes(&mut bytes, &a).expect("lengths");
