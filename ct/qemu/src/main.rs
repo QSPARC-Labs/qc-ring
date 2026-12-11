@@ -94,7 +94,7 @@ fn rotate_one(out: &mut [u64], a: &[u64], r: usize) {
 
 /// Clears the padding bits above `x^(r-1)`.
 fn trim(words: &mut [u64], r: usize) {
-    if r % 64 != 0 {
+    if !r.is_multiple_of(64) {
         let last = words.len() - 1;
         words[last] &= (1u64 << (r % 64)) - 1;
     }
@@ -309,7 +309,10 @@ mod semihosting {
             ADP_STOPPED_RUN_TIME_ERROR
         };
         call(SYS_EXIT, reason);
-        loop {}
+        // Not reached: QEMU ends the emulation on SYS_EXIT.
+        loop {
+            core::hint::spin_loop();
+        }
     }
 
     #[cfg(target_arch = "riscv32")]
@@ -428,8 +431,7 @@ mod counter {
             // SAFETY: as in `init`.
             let current = unsafe { read_volatile(SYST_CVR) };
             if WRAPS.load(Ordering::SeqCst) == wraps {
-                let ticks = u64::from(wraps) * u64::from(RELOAD + 1)
-                    + u64::from(RELOAD - current);
+                let ticks = u64::from(wraps) * u64::from(RELOAD + 1) + u64::from(RELOAD - current);
                 return ticks * INSTRUCTIONS_PER_TICK;
             }
         }

@@ -14,7 +14,7 @@
 //! The linear passes are kept out of line: inlined, each copy is unrolled,
 //! which on Cortex-M3 made the library 6 KB larger and no faster.
 
-use crate::karatsuba;
+use crate::karatsuba::{self, checked_sum};
 
 /// Operand length, in 64-bit words, from which Toom-3 is used; shorter
 /// operands go to Karatsuba. Rust 1.100.1, release, at the HQC and BIKE
@@ -58,29 +58,18 @@ pub(crate) const fn scratch_words(n: usize) -> Option<usize> {
     let mut n = n;
     let mut total: usize = 0;
     while n >= TOOM_WORDS {
-        let k = third(n);
-        // k <= usize::MAX / 3 + 1, so k + 1 cannot overflow.
-        n = k + 1;
+        // k <= usize::MAX / 3 + 1, so neither k + 1 nor 2 (k + 1) overflows.
+        n = third(n) + 1;
         // 6 (k + 1) by additions: a multiply by 6, unlike one by a power of
         // two, can compile to a multiply instruction.
-        let Some(two) = n.checked_mul(2) else {
-            return None;
-        };
-        let Some(level) = two.checked_add(two) else {
-            return None;
-        };
-        let Some(level) = level.checked_add(two) else {
-            return None;
-        };
-        let Some(sum) = total.checked_add(level) else {
+        let two = 2 * n;
+        let level = checked_sum(checked_sum(Some(two), two), two);
+        let Some(sum) = checked_sum(level, total) else {
             return None;
         };
         total = sum;
     }
-    let Some(base) = karatsuba::scratch_words(n) else {
-        return None;
-    };
-    total.checked_add(base)
+    checked_sum(karatsuba::scratch_words(n), total)
 }
 
 /// Scratch words [`mul_pieces`] needs for `n`-word operands, or `None` on
@@ -91,14 +80,10 @@ pub(crate) const fn scratch_words(n: usize) -> Option<usize> {
 /// level keeps the product at 1 in scratch, where [`mul`] puts it in `out`,
 /// and the products at 0 and infinity in the space of the evaluations.
 pub(crate) const fn pieces_scratch_words(n: usize) -> Option<usize> {
-    let Some(below) = scratch_words(n) else {
-        return None;
-    };
+    // `part` is below TOOM_WORDS or at most usize::MAX / 3 + 1, so 2 part
+    // cannot overflow.
     let part = if n < TOOM_WORDS { n } else { third(n) };
-    let Some(extra) = part.checked_mul(2) else {
-        return None;
-    };
-    below.checked_add(extra)
+    checked_sum(scratch_words(n), 2 * part)
 }
 
 /// Writes the full product `a * b` into `out`, overwriting it.
@@ -543,5 +528,63 @@ mod tests {
         }
         assert_eq!(scratch_words(usize::MAX), None);
         assert_eq!(pieces_scratch_words(usize::MAX), None);
+    }
+
+    /// The scratch sizes computed without overflow, in `u128`.
+    #[allow(clippy::as_conversions, reason = "usize constants widened to u128")]
+    fn scratch_words_u128(n: u128) -> u128 {
+        let (mut n, mut total) = (n, 0);
+        while n >= TOOM_WORDS as u128 {
+            n = n.div_ceil(3) + 1;
+            total += 6 * n;
+        }
+        total + karatsuba::scratch_words(n as usize).unwrap() as u128
+    }
+
+    #[allow(clippy::as_conversions, reason = "a usize constant widened to u128")]
+    fn pieces_scratch_words_u128(n: u128) -> u128 {
+        let part = if n < TOOM_WORDS as u128 {
+            n
+        } else {
+            n.div_ceil(3)
+        };
+        scratch_words_u128(n) + 2 * part
+    }
+
+    #[test]
+    #[allow(
+        clippy::as_conversions,
+        clippy::cast_possible_truncation,
+        clippy::integer_division_remainder_used,
+        reason = "u128 values are compared with usize::MAX before narrowing"
+    )]
+    fn scratch_sizes_are_none_exactly_on_overflow() {
+        let exact = |x: u128| (x <= usize::MAX as u128).then_some(x as usize);
+        // Lengths near the top of `usize`, where some sizes overflow and
+        // some do not. `usize::MAX / 10 * 3` fits `scratch_words` but
+        // overflows the final addition of `pieces_scratch_words`.
+        let mut lengths: Vec<usize> = (1..=16).map(|k| usize::MAX / k).collect();
+        lengths.extend([
+            usize::MAX - 1,
+            usize::MAX / 5 * 3,
+            usize::MAX / 16 * 7,
+            usize::MAX / 10 * 3,
+        ]);
+        // Small lengths too, where nothing overflows.
+        for n in (0..100).chain(lengths.iter().copied()) {
+            let wide = n as u128;
+            assert_eq!(scratch_words(n), exact(scratch_words_u128(wide)), "n = {n}");
+            assert_eq!(
+                pieces_scratch_words(n),
+                exact(pieces_scratch_words_u128(wide)),
+                "n = {n}"
+            );
+        }
+        assert!(lengths.iter().any(|&n| scratch_words(n).is_none()));
+        assert!(lengths.iter().any(|&n| scratch_words(n).is_some()));
+        assert!(lengths.iter().any(|&n| pieces_scratch_words(n).is_none()));
+        assert!(lengths.iter().any(|&n| pieces_scratch_words(n).is_some()));
+        let n = usize::MAX / 10 * 3;
+        assert!(scratch_words(n).is_some() && pieces_scratch_words(n).is_none());
     }
 }

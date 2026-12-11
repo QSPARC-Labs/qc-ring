@@ -403,4 +403,14 @@ mod tests {
             }
         }
     }
+
+    /// `mul` refuses operands longer than its base case rather than
+    /// computing a wrong product; `karatsuba::mul` never passes them.
+    #[test]
+    #[should_panic(expected = "clmul::mul: operands longer than BASE_WORDS")]
+    fn refuses_long_operands() {
+        let x = [1u64; BASE_WORDS + 1];
+        let mut out = [0u64; 2 * (BASE_WORDS + 1)];
+        mul(&mut out, &x, &x, u64::MAX);
+    }
 }
