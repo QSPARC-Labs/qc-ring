@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   about 31 to 39 times faster and `invert` 16 to 21 times. This base case
   is the crate's only `unsafe` code.
 - HQC and BIKE examples in the crate docs.
+- `Hash` for `Ring`, `Error` and `Buffer`.
 
 ### Changed
 - `Ring::square_n` gathers each output word from its source bits for odd

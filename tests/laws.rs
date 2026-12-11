@@ -139,7 +139,7 @@ fn products_match_naive_and_obey_ring_laws() {
         );
 
         // mul_acc adds the product to `out`, whose padding is dirty.
-        let mut acc = c.clone();
+        let mut acc = c;
         let mut scratch = vec![u64::MAX; ring.scratch_words()];
         ring.mul_acc(&mut acc, &a, &b, &mut scratch).unwrap();
         assert_eq!(acc, xor(&cc, &ab), "mul_acc, {msg}");

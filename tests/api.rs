@@ -474,3 +474,31 @@ fn error_messages() {
         "inversion needs a prime r for which 2 generates the group mod r"
     );
 }
+
+#[test]
+fn equal_values_hash_equally() {
+    use std::collections::HashSet;
+
+    let rings: HashSet<Ring> = [17, 17, 12323]
+        .into_iter()
+        .map(|r| Ring::new(r).unwrap())
+        .collect();
+    assert_eq!(rings.len(), 2);
+
+    let errors: HashSet<Error> = [
+        Error::InvalidDegree,
+        Error::InvalidDegree,
+        Error::InversionUnsupported,
+        Error::BufferLength {
+            buffer: Buffer::Scratch,
+            expected: 40,
+            actual: 39,
+        },
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(errors.len(), 3);
+
+    let buffers: HashSet<Buffer> = [Buffer::A, Buffer::A, Buffer::B].into_iter().collect();
+    assert_eq!(buffers.len(), 2);
+}

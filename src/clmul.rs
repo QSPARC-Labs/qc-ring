@@ -29,7 +29,10 @@
 //! 256-bit VPCLMULQDQ variant was no faster on the CPU measured, and
 //! Valgrind cannot run it, so it is left out.
 
-#![allow(unsafe_code)]
+#![allow(
+    unsafe_code,
+    reason = "the intrinsics are unsafe; this module is the crate's only unsafe code"
+)]
 
 use crate::karatsuba::{self, BaseCase};
 #[cfg(not(any(
@@ -223,14 +226,14 @@ pub(crate) fn mul_pieces(
 ///
 /// # Safety
 ///
-/// The CPU must have the carry-less multiply: PCLMULQDQ on x86-64, FEAT_AES
-/// and FEAT_PMULL on AArch64. Call it through [`Clmul`].
+/// The CPU must have the carry-less multiply: PCLMULQDQ on x86-64, `FEAT_AES`
+/// and `FEAT_PMULL` on AArch64. Call it through [`Clmul`].
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "pclmulqdq"))]
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "aes"))]
 unsafe fn mul(out: &mut [u64], a: &[u64], b: &[u64], last: u64) {
     #[cfg(test)]
     tests::KERNEL_CALLS.set(tests::KERNEL_CALLS.get() + 1);
-    // SAFETY, for every arm: `mul_lanes` has the same target feature and
+    // SAFETY: for every arm, `mul_lanes` has the same target feature and
     // precondition as this function.
     unsafe {
         match a.len().div_ceil(2) {
@@ -512,8 +515,8 @@ impl Lane {
 ///
 /// # Safety
 ///
-/// The CPU must have FEAT_AES and FEAT_PMULL (Rust's `aes` feature, which
-/// implies `neon`).
+/// The CPU must have `FEAT_AES` and `FEAT_PMULL` (Rust's `aes` feature,
+/// which implies `neon`).
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 unsafe fn pmull(a: u64, b: u64) -> u128 {

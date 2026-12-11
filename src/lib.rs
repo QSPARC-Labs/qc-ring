@@ -245,9 +245,10 @@
 //! # Constant time
 //!
 //! The sequence of operations is designed to depend only on `r` and, for
-//! [`Ring::square_n`], the public exponent `n`, never on operand values: no branches, early exits, or memory indices derived from
-//! operands, and no integer multiply or divide instructions, whose timing
-//! depends on their operands on some cores (such as Cortex-M3 and RV32I).
+//! [`Ring::square_n`], the public exponent `n`, never on operand values: no
+//! branches, early exits, or memory indices derived from operands, and no
+//! integer multiply or divide instructions, whose timing depends on their
+//! operands on some cores (such as Cortex-M3 and RV32I).
 //! The bit masks of the portable base cases and the result mask of
 //! [`Ring::invert`] pass through [`core::hint::black_box`], which keeps the
 //! optimizer from seeing their values. That is best effort, so the compiled
@@ -481,7 +482,6 @@ mod toom;
     )
 ))]
 use clmul as product;
-use product::{mul_pieces, pieces_scratch_words};
 #[cfg(not(all(
     not(qc_ring_backend = "portable"),
     any(
@@ -507,7 +507,7 @@ use product::{mul_pieces, pieces_scratch_words};
 use toom as product;
 
 use core::fmt;
-use core::hint::black_box;
+use core::hint;
 use zeroize::Zeroize;
 
 /// Bits per word of a packed ring element.
@@ -529,7 +529,7 @@ const MAX_SLICE_WORDS: usize = isize::MAX.unsigned_abs() / size_of::<u64>();
 const REPEATED_SQUARING_BELOW: usize = 8;
 
 /// Errors returned by this crate.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Error {
     /// `r` is zero, or so large that the scratch buffer could not exist.
@@ -549,7 +549,7 @@ pub enum Error {
 }
 
 /// Names the argument an [`Error::BufferLength`] refers to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Buffer {
     /// The output.
@@ -614,7 +614,7 @@ impl fmt::Display for Buffer {
 /// The ring GF(2)\[x\]/(x^r - 1) for a fixed `r`.
 ///
 /// Holds only public sizes; it is cheap to copy.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Ring {
     r: usize,
     words: usize,
@@ -650,7 +650,7 @@ impl Ring {
         // `2 * words` nor the subtraction can overflow: `words <= usize::MAX
         // / 64 + 1`, and the subtraction runs only when `scratch` is at most
         // the limit.
-        let scratch = match pieces_scratch_words(words) {
+        let scratch = match product::pieces_scratch_words(words) {
             Some(scratch)
                 if scratch <= MAX_SLICE_WORDS && 2 * words <= MAX_SLICE_WORDS - scratch =>
             {
@@ -923,7 +923,7 @@ impl Ring {
             self.mul(u, out, a, rest)?;
             let not_one = u.iter().skip(1).fold(u[0] ^ 1, |acc, &x| acc | x);
             let invertible = u64::from(not_one == 0);
-            let keep = black_box(0u64.wrapping_sub(invertible));
+            let keep = hint::black_box(0u64.wrapping_sub(invertible));
             for o in out.iter_mut() {
                 *o &= keep;
             }
@@ -1015,7 +1015,7 @@ impl Ring {
         // The padding bits of `a` and `b` are masked as they are read, so
         // the result does not depend on them, without a data-dependent
         // check. Each piece of the product is reduced as it arrives.
-        mul_pieces(a, b, self.last_mask, scratch, |offset, piece| {
+        product::mul_pieces(a, b, self.last_mask, scratch, |offset, piece| {
             self.add_piece(out, offset, piece);
         });
         // A product of reduced elements has no padding bits; for `mul_acc`
@@ -1030,7 +1030,7 @@ impl Ring {
     /// Adds `x^(64 offset) piece`, a piece of the product of two reduced
     /// elements, to `out`, reduced modulo `x^r - 1`. The piece must lie
     /// within the `2 * words` words of the product and have no bit at
-    /// `2r - 1` or above, as holds for the pieces of [`mul_pieces`].
+    /// `2r - 1` or above, as holds for the pieces of [`product::mul_pieces`].
     ///
     /// `x^r = 1` moves bit `r + j` to bit `j`. The bits of the piece at `r`
     /// and above that share the word of `x^(r-1)` are added to `out` both
@@ -1121,7 +1121,7 @@ fn check_exact(buffer: Buffer, actual: usize, expected: usize) -> Result<(), Err
 #[cfg(test)]
 mod tests {
     extern crate std;
-    use super::{Error, Ring, WORD_BITS, pieces_scratch_words, product};
+    use super::{Error, Ring, WORD_BITS, product};
 
     /// The base case this build selects on this CPU is the one CI expects,
     /// when it says so in `QC_RING_EXPECT_BASE_CASE`: `static` (selected at
@@ -1145,7 +1145,7 @@ mod tests {
     fn fits(words: usize) -> bool {
         // At most `usize::MAX / 64` words here, whose scratch size does not
         // overflow.
-        let scratch = pieces_scratch_words(words).unwrap();
+        let scratch = product::pieces_scratch_words(words).unwrap();
         let wide = |x: usize| u128::try_from(x).unwrap();
         let bytes = (wide(scratch) + 2 * wide(words)) * 8;
         bytes <= u128::try_from(isize::MAX).unwrap()
