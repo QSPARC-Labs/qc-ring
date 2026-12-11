@@ -1,0 +1,15 @@
+# The CI coverage job enforces 100% of lines itself (--fail-under-lines
+# 100); these statuses only report. The uploaded report merges the portable
+# and PCLMULQDQ builds and lists only the files under src/.
+coverage:
+  status:
+    project:
+      default:
+        target: 100%
+        threshold: 0%
+        informational: true
+    patch:
+      default:
+        target: 100%
+        threshold: 0%
+        informational: true

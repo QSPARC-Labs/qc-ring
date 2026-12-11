@@ -103,6 +103,16 @@ jobs:
       - run: rustup target add i686-unknown-linux-gnu
       - run: cargo test --locked --release --all-targets --target i686-unknown-linux-gnu
 
+  # Line coverage of src/, measured with cargo-llvm-cov over every test
+  # target (--all-targets: unit, integration and example tests) in the debug
+  # profile. Each build must cover 100% of the lines it compiles: the
+  # portable build (which has toom.rs and no clmul.rs) and the PCLMULQDQ
+  # build (which has clmul.rs). They use separate target directories, so
+  # their profiles cannot mix, and a check after each run fails if its
+  # report does not list the expected files. Debug, not release: in release
+  # builds small functions are inlined across crates, and llvm-cov can then
+  # take their counts from a test binary that never calls them. Codecov
+  # merges the two uploads; it only reports, and cannot fail the job.
   coverage:
     runs-on: ubuntu-latest
     steps:
@@ -113,12 +123,27 @@ jobs:
       - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: cargo-llvm-cov@0.9.1
-      - run: cargo llvm-cov --locked --all-targets --lcov --output-path lcov.info
+      - name: Coverage, portable build
+        run: |
+          cargo llvm-cov --locked --all-targets --fail-under-lines 100 --lcov --output-path portable.info \
+            || { echo "portable build: line coverage below 100% or a test failed"; exit 1; }
+          grep -q '/src/toom\.rs$' portable.info || { echo "portable report lacks src/toom.rs"; exit 1; }
+          grep -q '/src/karatsuba\.rs$' portable.info || { echo "portable report lacks src/karatsuba.rs"; exit 1; }
+          if grep -q '/src/clmul\.rs$' portable.info; then echo "portable report has src/clmul.rs"; exit 1; fi
+      - name: Coverage, PCLMULQDQ build
+        run: |
+          cargo llvm-cov --locked --all-targets --fail-under-lines 100 --lcov --output-path clmul.info \
+            || { echo "PCLMULQDQ build: line coverage below 100% or a test failed"; exit 1; }
+          grep -q '/src/clmul\.rs$' clmul.info || { echo "PCLMULQDQ report lacks src/clmul.rs"; exit 1; }
+        env:
+          RUSTFLAGS: -Dwarnings -C target-feature=+pclmulqdq
+          CARGO_LLVM_COV_TARGET_DIR: ${{ github.workspace }}/target/llvm-cov-clmul
       - uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        continue-on-error: true
         with:
-          files: lcov.info
+          files: portable.info,clmul.info
           token: ${{ secrets.CODECOV_TOKEN }}
-          fail_ci_if_error: true
+          fail_ci_if_error: false
 
   no_std:
     runs-on: ubuntu-latest
