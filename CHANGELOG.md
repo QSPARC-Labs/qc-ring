@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 ### Added
+- Run-time selection of the carry-less multiply base case, through the
+  `cpufeatures` crate, so that default builds use it on CPUs that have it:
+  on x86-64 with an operating system and on 64-bit AArch64 Linux and
+  Android. Builds that enable the target feature keep the compile-time
+  selection, with no check. `--cfg qc_ring_backend="portable"` forces the
+  portable base case on every CPU.
 - A base case on the carry-less multiply instruction, used when the build
   enables it: PCLMULQDQ on x86-64 (`-C target-feature=+pclmulqdq` or a
   `-C target-cpu` that has it) and PMULL on AArch64 (the `aes` target
@@ -28,7 +34,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Ring::mul` and `Ring::mul_acc` need about 55% less scratch: 26.7 KB
   instead of 58.1 KB at r = 57637 on 32-bit targets ([#8]).
   `Ring::invert_scratch_words` shrinks by the same amount.
-- With the carry-less multiply, scratch is about `3 * words()`.
+- With the carry-less multiply selected at compile time, scratch is about
+  `3 * words()`. With run-time selection, scratch covers both base cases.
 - `Ring::new` checks that the scratch of `Ring::invert`, now the largest
   buffer, fits in a slice.
 

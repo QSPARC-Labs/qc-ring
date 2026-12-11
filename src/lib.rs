@@ -164,24 +164,40 @@
 //!
 //! ## Carry-less multiply
 //!
-//! When the build enables a carry-less multiply instruction, the base case
-//! uses it instead, on up to 20 words, and the product is Karatsuba alone:
+//! Where the CPU has a carry-less multiply instruction, the base case uses
+//! it instead, on up to 20 words, and the product is Karatsuba alone:
 //! Toom-3 over this base case was slower at every length measured. The top
 //! Karatsuba level then reduces its three partial products into `out` as
 //! they are known, as the top Toom-3 level does, and operand padding is
-//! masked as it is read, down to the base case. The choice is made at
-//! compile time from the target features:
+//! masked as it is read, down to the base case. The instruction is
+//! PCLMULQDQ on x86-64 and PMULL on AArch64.
 //!
-//! - x86-64: PCLMULQDQ, with `-C target-feature=+pclmulqdq` or a
-//!   `-C target-cpu` that has it, such as `native` on most CPUs since 2010.
-//! - AArch64: PMULL, with the `aes` target feature, which Rust's
-//!   `aarch64-apple-darwin` target enables by default.
+//! The choice is made at compile time when the build enables the target
+//! feature: `-C target-feature=+pclmulqdq` or a `-C target-cpu` that has it
+//! (such as `native` on most x86-64 CPUs since 2010), or the `aes` feature on
+//! AArch64, which Rust's `aarch64-apple-darwin` target enables by default.
+//! The build then runs only on CPUs with the instruction, and makes no check.
 //!
-//! There is no runtime detection: a build without the feature uses the
-//! portable base case on every CPU. The base case splits the operands into
-//! lanes of two words and multiplies each pair of lanes with three
-//! carry-less multiplies (one Karatsuba step). Its `unsafe` blocks only call
-//! `core::arch` intrinsics on values.
+//! Otherwise the choice is made at run time, through the `cpufeatures`
+//! crate, on x86-64 with an operating system (CPUID; not SGX or UEFI) and on
+//! 64-bit AArch64 Linux and Android (`getauxval`, which links the C library
+//! through `libc`; not ILP32). The answer is cached in an atomic: the CPU is
+//! queried on the first product, or by each of several threads that make
+//! their first products at the same time, and later products read the
+//! cached answer and choose the base case from it. The choice depends only
+//! on the CPU, never on the operands. Other targets, and CPUs without the
+//! instruction, use the portable base case, and with run-time selection
+//! [`Ring::scratch_words`] covers both.
+//!
+//! Build with `--cfg qc_ring_backend="portable"` (for example
+//! `RUSTFLAGS='--cfg qc_ring_backend="portable"'`) to use the portable base
+//! case on every CPU, without the run-time check and without any `unsafe`
+//! code in the crate.
+//!
+//! The base case splits the operands into lanes of two words and multiplies
+//! each pair of lanes with three carry-less multiplies (one Karatsuba step).
+//! Its `unsafe` blocks call `core::arch` intrinsics on values, and the
+//! kernel compiled for the instruction.
 //!
 //! Median time per call on x86-64 (Intel Core Ultra 5 238V, Rust 1.100.1,
 //! one core pinned, 2026-12-10), from `examples/bench.rs`
@@ -197,6 +213,10 @@
 //! | 35851 | 728 us | 23.5 us |
 //! | 40973 | 925 us | 27.7 us |
 //! | 57637 | 1.48 ms | 48.0 us |
+//!
+//! The default build, which selects the base case at run time, was within
+//! 5% of the PCLMULQDQ build at each of these lengths (2026-12-11, same
+//! CPU, with other load on the machine), within the spread of repeated runs.
 //!
 //! `invert` takes 0.17, 0.47 and 0.93 ms at r = 12323, 24659 and 40973 with
 //! PCLMULQDQ, against 2.71, 9.24 and 19.2 ms without; with PCLMULQDQ,
@@ -261,21 +281,32 @@
 //!   12323); a planted branch in `square_n` was reported. The same holds on
 //!   x86-64 with the PCLMULQDQ base case, in its SSE and VEX encodings
 //!   (`+pclmulqdq` and `+avx2,+pclmulqdq`); a planted branch on an operand
-//!   word in that base case was reported.
+//!   word in that base case was reported. It holds as well for the default
+//!   x86-64 build, which selects the base case at run time: Valgrind's CPU
+//!   reports PCLMULQDQ, and a Callgrind run confirms that the kernel
+//!   executed; a planted branch in the kernel was reported. The portable
+//!   base case on x86-64 is checked with `--cfg qc_ring_backend="portable"`.
 //! - **BINSEC** (`ct/check-checkct.sh`, through cargo-checkct), on the
 //!   compiled code for `thumbv7m-none-eabi`, `riscv32i-unknown-none-elf`
-//!   and `x86_64-unknown-linux-gnu` with PCLMULQDQ: with every element
-//!   input secret, no branch, memory address, or multiply or divide operand
-//!   depends on them, for `mul`, `mul_acc`, `square`, `square_n` and
-//!   `invert` at `r = 83` and `mul` at `r = 17669`. Planted branches in
-//!   `square` and in the Karatsuba recursion, and a planted multiply, were
-//!   reported on both 32-bit targets, and a planted branch in the
-//!   PCLMULQDQ base case on x86-64.
+//!   and `x86_64-unknown-linux-gnu`: with every element input secret, no
+//!   branch, memory address, or multiply or divide operand depends on them,
+//!   for `mul`, `mul_acc`, `square`, `square_n` and `invert` at `r = 83` and
+//!   `mul` at `r = 17669`. On x86-64 three builds are checked: the default
+//!   build with CPUID reporting PCLMULQDQ, where the analysis of each
+//!   product must reach a carry-less multiply of the kernel, the same build
+//!   with CPUID reporting nothing (the portable fallback), and
+//!   `+pclmulqdq`. Planted branches in `square` and in the Karatsuba
+//!   recursion, and a planted multiply, were reported on both 32-bit
+//!   targets, and a planted branch in the PCLMULQDQ base case on x86-64, in
+//!   the default and `+pclmulqdq` builds.
 //! - **Intel's DOIT list** (`ct/check-doit.sh`): every instruction of the
 //!   x86-64 library built with `+pclmulqdq` is on the list, apart from
-//!   jumps, calls and returns, which the checks above cover. Built with AVX
-//!   (`+avx2` or `-C target-cpu=native`), the compiler also moves and
-//!   zeroes data with VMOVUPS, VMOVAPS and VXORPS, which are not on the
+//!   jumps, calls and returns, which the checks above cover. The same holds
+//!   for the default build, leaving out the feature detection (CPUID, on no
+//!   data) and the code that runs only on CPUs without PCLMULQDQ, whose
+//!   portable base case uses ANDPD, ORPD and XORPD, not on the list. Built
+//!   with AVX (`+avx2` or `-C target-cpu=native`), the compiler also moves
+//!   and zeroes data with VMOVUPS, VMOVAPS and VXORPS, which are not on the
 //!   list, though their SSE forms are.
 //! - **Bare metal under QEMU** (`ct/check-qemu.sh`), on
 //!   `riscv32i-unknown-none-elf` and `thumbv7m-none-eabi`: the product is
@@ -326,34 +357,98 @@
 //! Prototype. No independent review. Not for production use.
 
 #![no_std]
-// `forbid` cannot be relaxed by the `allow(unsafe_code)` of the `clmul`
-// module, so builds that compile that module use `deny`; every other build
-// keeps `forbid`.
+// Unsafe code is forbidden in every build without the `clmul` module (the
+// condition below is that of `mod clmul`). Where it is compiled, unsafe
+// code is denied, and that module alone allows it: `forbid` could not be
+// relaxed there.
 #![cfg_attr(
-    not(any(
-        all(target_arch = "x86_64", target_feature = "pclmulqdq"),
-        all(target_arch = "aarch64", target_feature = "aes")
+    not(all(
+        not(qc_ring_backend = "portable"),
+        any(
+            all(
+                target_arch = "x86_64",
+                any(
+                    target_feature = "pclmulqdq",
+                    not(any(target_os = "none", target_os = "uefi", target_env = "sgx"))
+                )
+            ),
+            all(
+                target_arch = "aarch64",
+                any(
+                    target_feature = "aes",
+                    all(
+                        target_pointer_width = "64",
+                        any(target_os = "linux", target_os = "android")
+                    )
+                )
+            )
+        )
     )),
     forbid(unsafe_code)
 )]
 #![cfg_attr(
-    any(
-        all(target_arch = "x86_64", target_feature = "pclmulqdq"),
-        all(target_arch = "aarch64", target_feature = "aes")
+    all(
+        not(qc_ring_backend = "portable"),
+        any(
+            all(
+                target_arch = "x86_64",
+                any(
+                    target_feature = "pclmulqdq",
+                    not(any(target_os = "none", target_os = "uefi", target_env = "sgx"))
+                )
+            ),
+            all(
+                target_arch = "aarch64",
+                any(
+                    target_feature = "aes",
+                    all(
+                        target_pointer_width = "64",
+                        any(target_os = "linux", target_os = "android")
+                    )
+                )
+            )
+        )
     ),
     deny(unsafe_code)
 )]
 
-#[cfg(any(
-    all(target_arch = "x86_64", target_feature = "pclmulqdq"),
-    all(target_arch = "aarch64", target_feature = "aes")
+// The carry-less multiply base case, compiled where the build enables the
+// instruction and where `cpufeatures` can detect it at run time: x86-64
+// with an operating system, and 64-bit AArch64 Linux and Android (not
+// ILP32, which `cpufeatures` does not support). Rust's Apple AArch64
+// targets enable the instruction. `--cfg qc_ring_backend="portable"` leaves
+// it out. Cargo.toml repeats the run-time part of this condition for the
+// `cpufeatures` dependency.
+#[cfg(all(
+    not(qc_ring_backend = "portable"),
+    any(
+        all(
+            target_arch = "x86_64",
+            any(
+                target_feature = "pclmulqdq",
+                not(any(target_os = "none", target_os = "uefi", target_env = "sgx"))
+            )
+        ),
+        all(
+            target_arch = "aarch64",
+            any(
+                target_feature = "aes",
+                all(
+                    target_pointer_width = "64",
+                    any(target_os = "linux", target_os = "android")
+                )
+            )
+        )
+    )
 ))]
 mod clmul;
 mod karatsuba;
 mod power;
-// Not used by the product in builds with the carry-less multiply.
+// Not used by the product where the carry-less multiply is selected at
+// compile time.
 #[cfg(any(
     test,
+    qc_ring_backend = "portable",
     not(any(
         all(target_arch = "x86_64", target_feature = "pclmulqdq"),
         all(target_arch = "aarch64", target_feature = "aes")
@@ -361,19 +456,55 @@ mod power;
 ))]
 mod toom;
 
-// The top level of the product. With the carry-less multiply as the base
-// case (module `clmul`), the product is Karatsuba alone: Toom-3 over it was
-// slower at every length measured.
-#[cfg(any(
-    all(target_arch = "x86_64", target_feature = "pclmulqdq"),
-    all(target_arch = "aarch64", target_feature = "aes")
+// The top level of the product, `product`: `clmul` where it is compiled, which falls
+// back to `toom` where it selects the base case at run time.
+#[cfg(all(
+    not(qc_ring_backend = "portable"),
+    any(
+        all(
+            target_arch = "x86_64",
+            any(
+                target_feature = "pclmulqdq",
+                not(any(target_os = "none", target_os = "uefi", target_env = "sgx"))
+            )
+        ),
+        all(
+            target_arch = "aarch64",
+            any(
+                target_feature = "aes",
+                all(
+                    target_pointer_width = "64",
+                    any(target_os = "linux", target_os = "android")
+                )
+            )
+        )
+    )
 ))]
-use karatsuba::{mul_pieces, pieces_scratch_words};
-#[cfg(not(any(
-    all(target_arch = "x86_64", target_feature = "pclmulqdq"),
-    all(target_arch = "aarch64", target_feature = "aes")
+use clmul as product;
+use product::{mul_pieces, pieces_scratch_words};
+#[cfg(not(all(
+    not(qc_ring_backend = "portable"),
+    any(
+        all(
+            target_arch = "x86_64",
+            any(
+                target_feature = "pclmulqdq",
+                not(any(target_os = "none", target_os = "uefi", target_env = "sgx"))
+            )
+        ),
+        all(
+            target_arch = "aarch64",
+            any(
+                target_feature = "aes",
+                all(
+                    target_pointer_width = "64",
+                    any(target_os = "linux", target_os = "android")
+                )
+            )
+        )
+    )
 )))]
-use toom::{mul_pieces, pieces_scratch_words};
+use toom as product;
 
 use core::fmt;
 use core::hint::black_box;
@@ -554,11 +685,13 @@ impl Ring {
     /// Toom-3 level and about `words()` for the levels below. Below 28 words,
     /// the full product of `2 * words()` and the scratch of Karatsuba.
     ///
-    /// Builds with the carry-less multiply (see the crate documentation) need
-    /// less: about `3 * words()`, `2 * words()` for the partial products of
-    /// the top Karatsuba level and about `words()` for the levels below, and
-    /// `2 * words()` up to 20 words. Size buffers from this function, not
-    /// from a number computed for another build.
+    /// Builds that select the carry-less multiply at compile time (see the
+    /// crate documentation) need less: about `3 * words()`, `2 * words()` for
+    /// the partial products of the top Karatsuba level and about `words()`
+    /// for the levels below, and `2 * words()` up to 20 words. Where it is
+    /// selected at run time, this is the larger of the two sizes, so that
+    /// either base case fits. Size buffers from this function, not from a
+    /// number computed for another build.
     #[must_use]
     pub const fn scratch_words(&self) -> usize {
         self.scratch
@@ -987,7 +1120,23 @@ fn check_exact(buffer: Buffer, actual: usize, expected: usize) -> Result<(), Err
 
 #[cfg(test)]
 mod tests {
-    use super::{Error, Ring, WORD_BITS, pieces_scratch_words};
+    extern crate std;
+    use super::{Error, Ring, WORD_BITS, pieces_scratch_words, product};
+
+    /// The base case this build selects on this CPU is the one CI expects,
+    /// when it says so in `QC_RING_EXPECT_BASE_CASE`: `static` (selected at
+    /// compile time), `dispatch-clmul` or `dispatch-portable` (selected at
+    /// run time), or `portable`. CI sets it in each job that tests one build,
+    /// so that the job cannot pass while testing another build or CPU path.
+    #[test]
+    fn selected_base_case_is_expected() {
+        let selected = product::selected_base_case();
+        let expected = std::env::var("QC_RING_EXPECT_BASE_CASE");
+        assert!(
+            expected.as_deref().ok().is_none_or(|e| e == selected),
+            "selected {selected}, expected {expected:?}"
+        );
+    }
 
     /// Whether elements of `words` words are allowed, by the rule
     /// [`Ring::new`] documents: the scratch of `invert`, the scratch of `mul`
