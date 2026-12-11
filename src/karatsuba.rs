@@ -38,6 +38,18 @@ const LEAF_WORDS: usize = BASE_WORDS;
 // The portable base case is never reached above `LEAF_WORDS`.
 const _: () = assert!(LEAF_WORDS >= BASE_WORDS);
 
+// The base case of [`mul`], for operands of at most `LEAF_WORDS` words.
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+    all(target_arch = "aarch64", target_feature = "aes")
+))]
+use crate::clmul::mul as leaf;
+#[cfg(not(any(
+    all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+    all(target_arch = "aarch64", target_feature = "aes")
+)))]
+use schoolbook as leaf;
+
 /// Scratch words [`mul`] needs for `n`-word operands, or `None` on overflow.
 ///
 /// Each Karatsuba level with half length `l = ceil(n / 2)` keeps the
@@ -81,10 +93,16 @@ pub(crate) const fn pieces_scratch_words(n: usize) -> Option<usize> {
     let Some(level) = l.checked_mul(4) else {
         return None;
     };
-    let Some(below) = scratch_words(l) else {
-        return None;
-    };
-    level.checked_add(below)
+    checked_sum(scratch_words(l), level)
+}
+
+/// `x + y`, or `None` if `x` is `None` or the sum overflows: a step of a
+/// checked sum of scratch sizes.
+pub(crate) const fn checked_sum(x: Option<usize>, y: usize) -> Option<usize> {
+    match x {
+        Some(x) => x.checked_add(y),
+        None => None,
+    }
 }
 
 /// Writes the full product `a * b` into `out`, overwriting it.
@@ -101,18 +119,8 @@ pub(crate) fn mul(out: &mut [u64], a: &[u64], b: &[u64], last: u64, scratch: &mu
     debug_assert_eq!(b.len(), n);
     debug_assert_eq!(out.len(), 2 * n);
 
-    #[cfg(any(
-        all(target_arch = "x86_64", target_feature = "pclmulqdq"),
-        all(target_arch = "aarch64", target_feature = "aes")
-    ))]
-    {
-        if n <= LEAF_WORDS {
-            crate::clmul::mul(out, a, b, last);
-            return;
-        }
-    }
-    if n <= BASE_WORDS {
-        schoolbook(out, a, b, last);
+    if n <= LEAF_WORDS {
+        leaf(out, a, b, last);
         return;
     }
 
@@ -225,6 +233,16 @@ fn add_halves(s: &mut [u64], x0: &[u64], x1: &[u64], last: u64) {
 /// Writes `a * b` into `out` for operands of `n <= BASE_WORDS` words,
 /// dispatching on the public length `n` so that each size gets fixed-size,
 /// unrolled code. The last word of each operand is read through `last`.
+///
+/// In builds with the carry-less multiply, only the tests call it, to check
+/// that base case against this one.
+#[cfg_attr(
+    any(
+        all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+        all(target_arch = "aarch64", target_feature = "aes")
+    ),
+    allow(dead_code)
+)]
 pub(crate) fn schoolbook(out: &mut [u64], a: &[u64], b: &[u64], last: u64) {
     match a.len() {
         1 => schoolbook_n::<1>(out, a, b, last),
@@ -662,16 +680,107 @@ mod tests {
     #[test]
     fn scratch_words_counts_levels() {
         assert_eq!(scratch_words(LEAF_WORDS), Some(0));
-        if LEAF_WORDS == 20 {
-            // 33 -> 17.
-            assert_eq!(scratch_words(33), Some(2 * 17));
-        } else if LEAF_WORDS == 8 {
-            // 33 -> 17 -> 9 -> 5.
-            assert_eq!(scratch_words(33), Some(2 * (17 + 9 + 5)));
-        } else {
-            // 33 -> 17 -> 9 -> 5 -> 3.
-            assert_eq!(scratch_words(33), Some(2 * (17 + 9 + 5 + 3)));
-        }
+        // The half lengths of 33 words above the base case of this build.
+        // The three cfgs are those that select `leaf` and `BASE_WORDS`, so
+        // exactly one applies.
+        #[cfg(any(
+            all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+            all(target_arch = "aarch64", target_feature = "aes")
+        ))]
+        let halves = [17];
+        #[cfg(all(
+            target_pointer_width = "64",
+            not(any(
+                all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+                all(target_arch = "aarch64", target_feature = "aes")
+            ))
+        ))]
+        let halves = [17, 9, 5];
+        #[cfg(all(
+            not(target_pointer_width = "64"),
+            not(any(
+                all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+                all(target_arch = "aarch64", target_feature = "aes")
+            ))
+        ))]
+        let halves = [17, 9, 5, 3];
+        assert_eq!(scratch_words(33), Some(2 * halves.iter().sum::<usize>()));
         assert_eq!(scratch_words(usize::MAX), None);
+    }
+
+    /// The scratch sizes computed without overflow, in `u128`.
+    #[allow(clippy::as_conversions, reason = "a usize constant widened to u128")]
+    fn scratch_words_u128(n: u128) -> u128 {
+        let leaf = LEAF_WORDS as u128;
+        let (mut n, mut total) = (n, 0);
+        while n > leaf {
+            n = n.div_ceil(2);
+            total += 2 * n;
+        }
+        total
+    }
+
+    #[allow(clippy::as_conversions, reason = "a usize constant widened to u128")]
+    fn pieces_scratch_words_u128(n: u128) -> u128 {
+        if n <= LEAF_WORDS as u128 {
+            return 2 * n;
+        }
+        let l = n.div_ceil(2);
+        4 * l + scratch_words_u128(l)
+    }
+
+    /// Lengths near the top of `usize`, where some scratch sizes overflow
+    /// and some do not. The base-case branch of `pieces_scratch_words`
+    /// (at most `LEAF_WORDS` words) cannot overflow and is covered by the
+    /// small lengths.
+    #[allow(
+        clippy::integer_division_remainder_used,
+        reason = "test lengths are public"
+    )]
+    fn large_lengths() -> Vec<usize> {
+        let mut lengths = Vec::new();
+        for shift in [0, 1, 2, 3] {
+            let top = usize::MAX >> shift;
+            lengths.extend([top, top - 1, top - 2, top / 2 + 1, top / 3, top / 4 * 3]);
+        }
+        lengths.extend((1..=12).map(|k| usize::MAX / k));
+        lengths
+    }
+
+    #[test]
+    #[allow(
+        clippy::as_conversions,
+        clippy::cast_possible_truncation,
+        reason = "usize fits in u128, and the u128 is compared with usize::MAX first"
+    )]
+    fn scratch_sizes_are_none_exactly_on_overflow() {
+        let exact = |x: u128| (x <= usize::MAX as u128).then_some(x as usize);
+        // Small lengths too, where nothing overflows.
+        for n in (0..100).chain(large_lengths()) {
+            let wide = n as u128;
+            assert_eq!(scratch_words(n), exact(scratch_words_u128(wide)), "n = {n}");
+            assert_eq!(
+                pieces_scratch_words(n),
+                exact(pieces_scratch_words_u128(wide)),
+                "n = {n}"
+            );
+        }
+        // Each function returns `None` for some of these lengths and a size
+        // for others, so the comparison above checks both outcomes.
+        let lengths = large_lengths();
+        assert!(lengths.iter().any(|&n| scratch_words(n).is_none()));
+        assert!(lengths.iter().any(|&n| scratch_words(n).is_some()));
+        assert!(lengths.iter().any(|&n| pieces_scratch_words(n).is_none()));
+        assert!(lengths.iter().any(|&n| pieces_scratch_words(n).is_some()));
+    }
+
+    /// `schoolbook` refuses operands longer than the 8 words it dispatches
+    /// on, rather than computing a wrong product; `mul` never passes them.
+    #[test]
+    #[should_panic(expected = "schoolbook: operands longer than BASE_WORDS")]
+    fn schoolbook_refuses_long_operands() {
+        let x = [1u64; 9];
+        let mut out = [0u64; 18];
+        schoolbook(&mut out, &x, &x, u64::MAX);
     }
 }

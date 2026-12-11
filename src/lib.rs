@@ -357,6 +357,14 @@ use zeroize::Zeroize;
 /// Bits per word of a packed ring element.
 pub const WORD_BITS: usize = 64;
 
+/// The most `u64` words a slice can hold: its size in bytes may not exceed
+/// `isize::MAX`.
+#[allow(
+    clippy::integer_division_remainder_used,
+    reason = "evaluated at compile time, on constants"
+)]
+const MAX_SLICE_WORDS: usize = isize::MAX.unsigned_abs() / size_of::<u64>();
+
 /// Errors returned by this crate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -474,19 +482,19 @@ impl Ring {
         } else {
             (1u64 << bits_in_last) - 1
         };
-        let Some(scratch) = pieces_scratch_words(words) else {
-            return Err(Error::InvalidDegree);
-        };
-        // The scratch of `invert` is the largest buffer, so if it fits in a
-        // slice so does every other one. `2 * words` cannot overflow:
-        // `words <= usize::MAX / 64 + 1`.
-        let Some(invert_scratch) = scratch.checked_add(2 * words) else {
-            return Err(Error::InvalidDegree);
-        };
-        match invert_scratch.checked_mul(size_of::<u64>()) {
-            Some(bytes) if bytes <= isize::MAX.unsigned_abs() => {}
+        // The scratch of `invert`, `scratch + 2 * words`, is the largest
+        // buffer, so if it fits in a slice so does every other one. Neither
+        // `2 * words` nor the subtraction can overflow: `words <= usize::MAX
+        // / 64 + 1`, and the subtraction runs only when `scratch` is at most
+        // the limit.
+        let scratch = match pieces_scratch_words(words) {
+            Some(scratch)
+                if scratch <= MAX_SLICE_WORDS && 2 * words <= MAX_SLICE_WORDS - scratch =>
+            {
+                scratch
+            }
             _ => return Err(Error::InvalidDegree),
-        }
+        };
         Ok(Self {
             r,
             words,
@@ -919,5 +927,53 @@ fn check_exact(buffer: Buffer, actual: usize, expected: usize) -> Result<(), Err
             expected,
             actual,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Error, Ring, WORD_BITS, pieces_scratch_words};
+
+    /// Whether elements of `words` words are allowed, by the rule
+    /// [`Ring::new`] documents: the scratch of `invert`, the scratch of `mul`
+    /// plus `2 * words` words, is at most `isize::MAX` bytes. In `u128`, so
+    /// nothing overflows.
+    fn fits(words: usize) -> bool {
+        // At most `usize::MAX / 64` words here, whose scratch size does not
+        // overflow.
+        let scratch = pieces_scratch_words(words).unwrap();
+        let wide = |x: usize| u128::try_from(x).unwrap();
+        let bytes = (wide(scratch) + 2 * wide(words)) * 8;
+        bytes <= u128::try_from(isize::MAX).unwrap()
+    }
+
+    /// `Ring::new` accepts `r` exactly up to the last `r` of the largest
+    /// word count that fits.
+    #[test]
+    #[allow(
+        clippy::integer_division_remainder_used,
+        reason = "the search bounds are public"
+    )]
+    fn new_accepts_exactly_the_lengths_that_fit() {
+        // The largest word count that fits, by binary search: the scratch
+        // grows with the length (checked in the `karatsuba` and `toom`
+        // tests). Invariant: `lo` fits and `hi` does not.
+        let (mut lo, mut hi) = (1, usize::MAX / WORD_BITS);
+        assert!(fits(lo) && !fits(hi));
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if fits(mid) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let largest = lo * WORD_BITS;
+        let ring = Ring::new(largest).unwrap();
+        assert_eq!(ring.words(), lo);
+        assert!(Ring::new(largest - (WORD_BITS - 1)).is_ok());
+        for r in [largest + 1, largest + WORD_BITS] {
+            assert_eq!(Ring::new(r), Err(Error::InvalidDegree), "r = {r}");
+        }
     }
 }
