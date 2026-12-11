@@ -92,6 +92,21 @@ fn rotate_one(out: &mut [u64], a: &[u64], r: usize) {
     }
 }
 
+/// `out = a^(2^n)` in the ring, by moving bit `i` to bit `i 2^n mod r`.
+fn square_n_scatter(out: &mut [u64], a: &[u64], r: usize, n: usize) {
+    let mut step = 1 % r;
+    for _ in 0..n {
+        step = 2 * step % r;
+    }
+    out.fill(0);
+    let mut j = 0;
+    for i in 0..r {
+        let bit = (a[i / 64] >> (i % 64)) & 1;
+        out[j / 64] ^= bit << (j % 64);
+        j = (j + step) % r;
+    }
+}
+
 /// Clears the padding bits above `x^(r-1)`.
 fn trim(words: &mut [u64], r: usize) {
     if !r.is_multiple_of(64) {
@@ -202,16 +217,21 @@ fn run() -> bool {
     ok
 }
 
-/// Instructions for `square` and `invert` at the BIKE lengths, after
-/// checking on the target that `a a^-1 = 1` and `a^2 = a a`.
+/// Instructions for `square`, `square_n` (with `n = r / 2`) and `invert` at
+/// the BIKE lengths, after checking on the target that `a a^-1 = 1`,
+/// `a^2 = a a`, that `square_n` with `n = 1` is `square`, and that the
+/// measured `square_n` agrees with moving each bit to its position.
 fn other_operations(bufs: &mut Buffers, state: &mut u64) -> bool {
     let mut ok = true;
-    print_line(format_args!("r,square_instructions,invert_instructions"));
+    print_line(format_args!(
+        "r,square_instructions,square_n_instructions,invert_instructions"
+    ));
     for r in [12323, 24659, 40973] {
         let ring = Ring::new(r).unwrap_or_else(|_| fail("invalid r"));
         let w = ring.words();
         let scratch = &mut bufs.scratch[..ring.invert_scratch_words()];
-        let (a, t, u) = (&mut bufs.a[..w], &mut bufs.t[..w], &mut bufs.u[..w]);
+        let (a, b) = (&mut bufs.a[..w], &mut bufs.b[..w]);
+        let (t, u) = (&mut bufs.t[..w], &mut bufs.u[..w]);
         fill(a, state);
         trim(a, r);
         // Odd weight, so a is invertible unless a multiple of Phi_r.
@@ -230,6 +250,22 @@ fn other_operations(bufs: &mut Buffers, state: &mut u64) -> bool {
             ok = false;
         }
 
+        u.fill(u64::MAX);
+        if ring.square_n(u, a, 1).is_err() || t != u {
+            print_line(format_args!("r = {r}: square_n(a, 1) != a^2"));
+            ok = false;
+        }
+        let start = counter::read();
+        if ring.square_n(u, a, r / 2).is_err() {
+            fail("square_n returned an error");
+        }
+        let square_n = counter::read() - start;
+        square_n_scatter(b, a, r, r / 2);
+        if u != b {
+            print_line(format_args!("r = {r}: square_n(a, r / 2) is wrong"));
+            ok = false;
+        }
+
         let start = counter::read();
         let invertible = ring.invert(t, a, scratch);
         let invert = counter::read() - start;
@@ -238,7 +274,7 @@ fn other_operations(bufs: &mut Buffers, state: &mut u64) -> bool {
             print_line(format_args!("r = {r}: a a^-1 != 1"));
             ok = false;
         }
-        print_line(format_args!("{r},{square},{invert}"));
+        print_line(format_args!("{r},{square},{square_n},{invert}"));
     }
     ok
 }
