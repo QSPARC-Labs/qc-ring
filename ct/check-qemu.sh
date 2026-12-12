@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
-# Run Ring::mul bare metal under QEMU (ct/qemu): check the product on the
-# target, then print instructions and stack per call and the code size of
-# the library.
+# Run Ring::mul and Ring::mul_vartime bare metal under QEMU (ct/qemu):
+# check the products on the target, then print instructions and stack per
+# call and the code size of the library. The harness fails unless, at every
+# length, the measured Ring::mul_vartime takes at most 2/3 of the
+# instructions of the measured Ring::mul. This compares the cost of the two
+# calls; it failed when Ring::mul_vartime was sent to the masked base case.
 #
 # Usage: ct/check-qemu.sh <riscv32i-unknown-none-elf | thumbv7m-none-eabi>
 # Needs qemu-system-riscv32 or qemu-system-arm, and the llvm-tools rustup
