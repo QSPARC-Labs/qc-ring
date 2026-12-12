@@ -164,6 +164,9 @@
 //!
 //! In the same runs, `invert` took 63.0 M (RV32I) and 70.7 M (Cortex-M3)
 //! instructions at r = 12323, and 420 M and 476 M at r = 40973.
+//! [`Ring::mul_vartime`], whose table is on the stack, used 1696 to 1964
+//! bytes of stack on RV32I and 1604 to 1824 on Cortex-M3 across the six
+//! lengths.
 //!
 //! These are instruction counts, not cycles: QEMU does not model the
 //! pipeline or memory of a real core.
@@ -206,29 +209,33 @@
 //! kernel compiled for the instruction.
 //!
 //! Median time per call on x86-64 (Intel Core Ultra 5 238V, Rust 1.100.1,
-//! one core pinned, 2026-12-10, on the code before [`Ring::mul_vartime`]
-//! was added; not measured again since), from `examples/bench.rs`
-//! (`taskset -c 2 cargo run --release --example bench -- [invert | square_n] r...`,
-//! with `RUSTFLAGS="-C target-feature=+pclmulqdq"` for the second column);
-//! medians of repeated runs differed by up to 4%:
+//! one core pinned, 2026-12-11, this version), the middle of three runs
+//! of `examples/bench.rs`:
+//!
+//! ```text
+//! taskset -c 2 cargo run --release --example bench -- [vartime | invert | square_n] r...
+//! ```
+//!
+//! The first column is the build with `--cfg qc_ring_backend="portable"`,
+//! the second the build with `-C target-feature=+pclmulqdq`; in each
+//! column, the medians of the three runs differed by up to 9%:
 //!
 //! | `r` | `mul`, portable | `mul`, PCLMULQDQ |
 //! |---|---|---|
-//! | 12323 | 149 us | 4.0 us |
-//! | 17669 | 252 us | 7.1 us |
-//! | 24659 | 464 us | 11.9 us |
-//! | 35851 | 728 us | 23.5 us |
-//! | 40973 | 925 us | 27.7 us |
-//! | 57637 | 1.48 ms | 48.0 us |
+//! | 12323 | 153 us | 4.0 us |
+//! | 17669 | 257 us | 7.0 us |
+//! | 24659 | 472 us | 12.7 us |
+//! | 35851 | 739 us | 23.1 us |
+//! | 40973 | 928 us | 28.1 us |
+//! | 57637 | 1.50 ms | 48.5 us |
 //!
-//! The default build, which selects the base case at run time, was within
-//! 5% of the PCLMULQDQ build at each of these lengths (2026-12-11, same
-//! CPU, with other load on the machine, also before [`Ring::mul_vartime`]),
-//! within the spread of repeated runs.
+//! The medians of the default build, which selects the base case at run
+//! time, were within 2% of those of the PCLMULQDQ build at each of these
+//! lengths.
 //!
-//! In the same earlier runs, `invert` took 0.17, 0.47 and 0.93 ms at
-//! r = 12323, 24659 and 40973 with PCLMULQDQ, against 2.71, 9.24 and
-//! 19.2 ms without; with PCLMULQDQ, `square_n` was about 30% to 40% of it.
+//! In the same runs, `invert` took 0.17, 0.46 and 0.93 ms at r = 12323,
+//! 24659 and 40973 with PCLMULQDQ, in the default build as well, against
+//! 2.72, 9.21 and 19.1 ms in the portable build.
 //!
 //! ## Public operand
 //!
@@ -251,24 +258,26 @@
 //! but put the secret in the addresses. Words are 32 bits on 32-bit
 //! targets, as in the portable base case.
 //!
-//! Median time per call on x86-64 with the portable base case forced (same
-//! machine and method as above, this version, 2026-12-11, three runs of
-//! `bench [vartime] r...` each):
+//! Median time per call on x86-64 with the portable base case forced (the
+//! same runs as above):
 //!
 //! | `r` | `mul`, portable | `mul_vartime`, portable |
 //! |---|---|---|
-//! | 12323 | 148 to 155 us | 27.2 to 27.4 us |
-//! | 17669 | 252 to 259 us | 50.2 to 51.8 us |
+//! | 12323 | 153 us | 27.2 us |
+//! | 17669 | 257 us | 50.7 us |
+//! | 24659 | 472 us | 80.2 us |
+//! | 35851 | 739 us | 139 us |
+//! | 40973 | 928 us | 162 us |
+//! | 57637 | 1.50 ms | 287 us |
 //!
-//! That is 5.0 to 5.7 times faster, run by run. With PCLMULQDQ,
-//! `mul_vartime` is `mul`, and it timed the same in the default build
-//! (earlier the same day, before the table wipe moved into `Drop`). In the
-//! QEMU runs of the instruction table under Algorithm, `mul` took 1.89 to
-//! 2.17 times as many instructions as `mul_vartime` on RV32I and 2.13 to
-//! 2.36 times as many on Cortex-M3, at each of its six lengths. With both
-//! in one program the library code is 13.3 KB larger on RV32I (30,236
-//! bytes against 16,892 for the code before `mul_vartime`, both built the
-//! same day) and 11.5 KB larger on Cortex-M3 (27,898 against 16,378).
+//! That is 4.9 to 5.9 times faster, run by run. With PCLMULQDQ, `mul_vartime`
+//! is `mul`, and its medians were within 5% of those of `mul` in the default
+//! build. In the QEMU runs of the instruction table under Algorithm, `mul` took
+//! 1.89 to 2.17 times as many instructions as `mul_vartime` on RV32I and 2.13
+//! to 2.36 times as many on Cortex-M3, at each of its six lengths. With both in
+//! one program the library code is 13.3 KB larger on RV32I (30,236 bytes
+//! against 16,892 for the code before `mul_vartime`, both built the same day)
+//! and 11.5 KB larger on Cortex-M3 (27,898 against 16,378).
 //!
 //! ## Powers of two
 //!
@@ -279,17 +288,18 @@
 //! cryptography", CSCML 2020). The source positions are computed by
 //! additions mod `r`, not stored. [`Ring::invert`] squares repeatedly
 //! instead for exponents below 8, where that is cheaper. Median time of
-//! `square_n` with `n = r / 2` (`examples/bench.rs square_n`, same machine,
-//! builds and earlier code as the x86-64 table above, 2026-12-10), and
-//! instructions under QEMU (this version, 2026-12-11, as above):
+//! `square_n` with `n = r / 2` (`examples/bench.rs square_n`, the PCLMULQDQ
+//! build in the same runs as the x86-64 table above), and instructions
+//! under QEMU (this version, 2026-12-11, as above):
 //!
 //! | `r` | x86-64 | RV32I | Cortex-M3 |
 //! |---|---|---|---|
 //! | 12323 | 6.9 us | 260 k | 341 k |
-//! | 24659 | 14.6 us | 521 k | 680 k |
-//! | 40973 | 25.1 us | 868 k | 1.13 M |
+//! | 24659 | 14.9 us | 521 k | 680 k |
+//! | 40973 | 25.2 us | 868 k | 1.13 M |
 //!
-//! The time was the same with and without PCLMULQDQ.
+//! The medians of the portable and default builds were within 5% of these
+//! times.
 //!
 //! # Constant time
 //!
@@ -425,8 +435,8 @@
 //!   compares the cost of the two calls, not which functions ran (BINSEC
 //!   shows the table is reached on these targets, and Callgrind on x86-64
 //!   and i686). Passed on 2026-12-11 on this version with QEMU 8.2.2, and
-//!   failed, as it must, with `mul_vartime` sent to the masked base case at
-//!   r = 57637 only, and at every length.
+//!   failed with each of two tested changes that send `mul_vartime` to the
+//!   masked base case: at r = 57637 only, and at every length.
 //! - **Assembly, by hand,** on `thumbv7m-none-eabi`: masks are built
 //!   without branches, and the conditional branches seen test lengths, loop
 //!   counters or bounds. This was a pattern review, on 2026-12-10, of the
@@ -461,29 +471,51 @@
 //!     the same setup: no leak detected in 14 runs, largest |t| 2.46. Their
 //!     `leak` controls were flagged (|t| 4,429 to 70,043 over 8 runs) and
 //!     their `null` controls stayed at or below |t| 2.27.
-//!   - [`Ring::mul_vartime`] and [`Ring::mul_acc_vartime`], forced portable
-//!     build (the table base case), 2026-12-11, on this version before its
-//!     table wipe moved into `Drop`, at `r = 17669` with 60,000
-//!     samples, with and without the eviction, varying only the left
-//!     operand: the right one is the same public value in both classes.
-//!     Other jobs ran on other cores during some of the runs. The `leak`
-//!     controls were flagged (|t| 5,234 to 12,731 over 4 runs), the `null`
-//!     controls stayed at or below |t| 2.56, and all-zero, dense and sparse
-//!     inputs gave no leak for either operation in 12 runs, largest |t|
-//!     2.40. These runs say nothing about the right operand, whose timing is
-//!     not claimed to be constant.
-//!   - AArch64: the evidence is the `timing-aarch64` CI job, which runs
-//!     every operation and mode on a GitHub macOS runner (the PMULL base
-//!     case) with DIT off and on; it has not yet been rerun on this code.
-//!     Results from a shared virtual machine are weak evidence either way.
-//!     Version 0.1.0 timed an all-zero `b` differently from a random `b`
-//!     (|t| 7.35 and 8.05) on one Apple CPU with DIT off. That run predates
-//!     the staging fix and has not been retested; its cause is unresolved.
+//!   - On this version, 2026-12-11, for the portable and default builds,
+//!     with and without the eviction: `mul` (all-zero, dense and sparse),
+//!     `mul_acc` (dense), [`Ring::mul_vartime`] (all-zero, dense and
+//!     sparse), [`Ring::mul_acc_vartime`] (dense), `square` and `square_n`
+//!     (dense) and `invert` (all-zero and sparse), with `null` and `leak`
+//!     controls for `mul`, `mul_vartime` and `invert`. The right operand of
+//!     `mul_vartime` and `mul_acc_vartime` was the same public value in both
+//!     classes, so these runs say nothing about it; its timing is not
+//!     claimed to be constant. Every `leak` control was flagged (|t| 1,942
+//!     to 10,141 over 12 runs), `invert` with an all-zero input was flagged
+//!     in the portable build (next item), and the 58 other runs, `null`
+//!     controls included, gave no leak (largest |t| 2.69).
+//!   - That case was flagged in all 8 portable runs at the normal clock on
+//!     2026-12-11 and 2026-12-12 (|t| 5.08 to 7.72), with DOITM set or not,
+//!     while one `mul` on an all-zero input was not. With turbo off and the
+//!     P-state limits set to hold the clock at its base frequency, it gave
+//!     no leak in 4 runs (largest |t| 1.49), and its `leak` control was
+//!     still flagged (|t| 21,362) and its `null` control was not
+//!     (|t| 0.34). The likely cause is the CPU's frequency scaling, which
+//!     Memcheck and BINSEC do not model: the clock follows the power draw,
+//!     which depends on the data (the Hertzbleed effect). These runs did
+//!     not measure the clock or the power draw, and the statistic does not
+//!     say which class was faster. Constant-time code does not prevent such
+//!     an effect. The default build, whose `invert` takes 0.17 ms instead of
+//!     2.7 ms, was not flagged (|t| 0.86 and 0.70). Why the 2026-12-10 runs
+//!     above did not flag this case is not known.
+//!   - AArch64: the evidence is the `timing-aarch64` CI job, which runs `mul`,
+//!     `mul_acc`, `square`, `square_n` and `invert` in every mode on a GitHub
+//!     macOS runner (the PMULL base case, where `mul_vartime` is `mul`) with
+//!     DIT off and on, if the CPU has DIT. Version 0.1.0 timed an all-zero `b`
+//!     differently from a random `b` (|t| 7.35 and 8.05) on one Apple CPU with
+//!     DIT off, with the harness before inputs were staged. With the staged
+//!     harness, the 12 runs of the job on 2026-12-11, on 12 revisions before
+//!     `mul_vartime` was added (11 on an Apple M1 and one on an M2 Pro, both
+//!     virtual, all with DIT), passed, and the all-zero cases gave |t| 2.68 at
+//!     most with DIT off. Results from a shared virtual machine are weak
+//!     evidence either way, and the cause of the 0.1.0 result is not known.
 //!
 //! The secrets of HQC and BIKE are sparse, so most of their words are zero.
 //! On AArch64, set DIT before multiplying secret operands where the CPU
 //! supports it, and do not rely on this crate alone until it has been
-//! measured on the deployed CPU.
+//! measured on the deployed CPU. On a CPU that changes its clock with its
+//! power draw, the time of a long computation can depend on its data
+//! whatever the code does; where that matters, hold the clock at a fixed
+//! frequency.
 //!
 //! # Status
 //!
@@ -852,9 +884,9 @@ impl Ring {
     /// Words past that prefix are not touched. The base case also keeps
     /// operand-derived words on the stack, which it zeroes before returning:
     /// about 720 bytes on 64-bit targets, 640 with the carry-less multiply,
-    /// and less on 32-bit targets. Wiping `a`, `b` and `out` is up to the caller, and copies
-    /// the compiler keeps in registers or spills to the stack are not
-    /// covered.
+    /// and less on 32-bit targets. Wiping `a`, `b` and `out` is up to the
+    /// caller, and copies the compiler keeps in registers or spills to the
+    /// stack are not covered.
     ///
     /// # Errors
     ///
@@ -905,9 +937,9 @@ impl Ring {
     /// documentation), the base case reads a table of the 16 products of a
     /// piece of `a` by the polynomials of degree below 4, four bits of
     /// `public_b` at a time; this was about 5 times faster than
-    /// [`Ring::mul`] on x86-64 (see the crate documentation). Where the carry-less
-    /// multiply runs, this is [`Ring::mul`]. The choice depends only on the
-    /// build and the CPU, as for [`Ring::mul`].
+    /// [`Ring::mul`] on x86-64 (see the crate documentation). Where the
+    /// carry-less multiply runs, this is [`Ring::mul`]. The choice depends
+    /// only on the build and the CPU, as for [`Ring::mul`].
     ///
     /// Buffers, scratch ([`Ring::scratch_words`]) and padding are as for
     /// [`Ring::mul`], and so is the scratch prefix, zero again on `Ok`.
