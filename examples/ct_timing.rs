@@ -8,6 +8,9 @@
 //! - `mul`: `a x` for a fixed public `a`.
 //! - `mul_acc`: `out + a x`, with `out` reset to the same public value
 //!   before every call.
+//! - `mul_vartime` and `mul_acc_vartime`: as `mul` and `mul_acc`, with `x`
+//!   as the left operand, which may be secret, and the fixed `a` as the
+//!   public right operand.
 //! - `square`: `x^2`.
 //! - `square_n`: `x^(2^n)` with [`SQUARE_N`] as the public exponent.
 //! - `invert`: `x^-1`. Needs an `r` where `invert` is supported, such as the
@@ -108,6 +111,8 @@ const SQUARE_N: usize = 77;
 enum Op {
     Mul,
     MulAcc,
+    MulVartime,
+    MulAccVartime,
     Square,
     SquareN,
     Invert,
@@ -118,21 +123,28 @@ impl Op {
         match name {
             "mul" => Op::Mul,
             "mul_acc" => Op::MulAcc,
+            "mul_vartime" => Op::MulVartime,
+            "mul_acc_vartime" => Op::MulAccVartime,
             "square" => Op::Square,
             "square_n" => Op::SquareN,
             "invert" => Op::Invert,
             other => {
-                panic!("unknown operation {other}; use mul, mul_acc, square, square_n or invert")
+                panic!(
+                    "unknown operation {other}; use mul, mul_acc, mul_vartime, \
+                     mul_acc_vartime, square, square_n or invert"
+                )
             }
         }
     }
 
     /// Runs the operation on the secret input `x`; `a` is the public factor
-    /// of `mul` and `mul_acc`.
+    /// of the products.
     fn run(self, ring: &Ring, out: &mut [u64], a: &[u64], x: &[u64], scratch: &mut [u64]) {
         match self {
             Op::Mul => ring.mul(out, a, x, scratch),
             Op::MulAcc => ring.mul_acc(out, a, x, scratch),
+            Op::MulVartime => ring.mul_vartime(out, x, a, scratch),
+            Op::MulAccVartime => ring.mul_acc_vartime(out, x, a, scratch),
             Op::Square => ring.square(out, x),
             Op::SquareN => ring.square_n(out, x, SQUARE_N),
             Op::Invert => ring.invert(out, x, scratch).map(|ok| {
@@ -147,7 +159,7 @@ impl Op {
     /// all-zero input of `invert` has no inverse and gives zero).
     fn run_leaky(self, ring: &Ring, out: &mut [u64], a: &[u64], x: &[u64], scratch: &mut [u64]) {
         if x.iter().all(|&w| w == 0) {
-            if self != Op::MulAcc {
+            if !matches!(self, Op::MulAcc | Op::MulAccVartime) {
                 out.fill(0);
             }
             return;
@@ -304,7 +316,8 @@ fn main() -> ExitCode {
     let w = ring.words();
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     let a: Vec<u64> = (0..w).map(|_| rng.next()).collect();
-    // The value `out` holds before each call; only `mul_acc` reads it.
+    // The value `out` holds before each call; only the accumulating
+    // products read it.
     let out_init: Vec<u64> = (0..w).map(|_| rng.next()).collect();
     let scrub = args.next().is_some_and(|s| s == "scrub");
     let dit = args.next().is_some_and(|s| s == "dit");

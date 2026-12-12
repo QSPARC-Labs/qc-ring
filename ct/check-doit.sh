@@ -11,8 +11,8 @@
 # uses when AVX is enabled, and `default` for the default build, which
 # selects the base case at run time and so also holds the portable one.
 # That build is checked without the functions named in `set_aside` below:
-# those that run only on CPUs without PCLMULQDQ (the portable base case,
-# Toom-3 and Karatsuba over the portable base case) and the feature
+# those that run only on CPUs without PCLMULQDQ (the portable and table
+# base cases, Toom-3 and Karatsuba over them) and the feature
 # detection (qc_ring::clmul::detected::init_get::init_inner), which runs
 # once, on public data. Every name must be a function of the library, or
 # the check fails; any other function is checked. CPUID, which is not on the
@@ -31,7 +31,18 @@ objdump=$(rustc --print sysroot)/lib/rustlib/$host/bin/llvm-objdump
 [ -x "$objdump" ] || { echo "llvm-objdump not found: rustup component add llvm-tools" >&2; exit 2; }
 allowed=$(grep -v '^#' ct/doit-x86.txt)
 set_aside=$(cat <<'EOF'
+<[[core::cell::Cell<u64>; 9]]>::as_flattened_mut
+<qc_ring::table::PublicTable>::mul_n::<1>
+<qc_ring::table::PublicTable>::mul_n::<2>
+<qc_ring::table::PublicTable>::mul_n::<3>
+<qc_ring::table::PublicTable>::mul_n::<4>
+<qc_ring::table::PublicTable>::mul_n::<5>
+<qc_ring::table::PublicTable>::mul_n::<6>
+<qc_ring::table::PublicTable>::mul_n::<7>
+<qc_ring::table::PublicTable>::mul_n::<8>
+<qc_ring::table::PublicTable>::new
 qc_ring::clmul::detected::init_get::init_inner
+qc_ring::karatsuba::mul::<&qc_ring::table::PublicTable>
 qc_ring::karatsuba::mul::<qc_ring::karatsuba::Portable>
 qc_ring::karatsuba::schoolbook
 qc_ring::toom::add_shifted::<1>
@@ -41,9 +52,11 @@ qc_ring::toom::add_shifted::<4>
 qc_ring::toom::divide_by_x2_plus_x
 qc_ring::toom::evaluate_at_one
 qc_ring::toom::evaluate_at_x
-qc_ring::toom::mul
-qc_ring::toom::mul_pieces::<<qc_ring::Ring>::product::{closure#0}>
+qc_ring::toom::mul::<&qc_ring::table::PublicTable>
+qc_ring::toom::mul::<qc_ring::karatsuba::Portable>
+qc_ring::toom::mul_pieces_vartime::<<qc_ring::Ring>::product<qc_ring::PublicB>::{closure#0}>
 qc_ring::toom::xor_into
+qc_ring::toom::xor_masked
 EOF
 )
 

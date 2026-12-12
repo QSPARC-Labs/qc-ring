@@ -16,7 +16,7 @@
 #
 # Every run is logged to QC_RING_BINSEC_LOG/<entry point>.log, with a first
 # line naming the CPUID stub and the number of goals. Other targets run
-# unchanged.
+# unchanged. For every target the arguments are recorded in <script>.args.
 #
 # Environment: QC_RING_BINSEC (the real binsec), QC_RING_CPUID (clmul or
 # zero), QC_RING_BINSEC_LOG (a directory).
@@ -31,6 +31,10 @@ for ((i = 0; i + 1 < ${#args[@]}; i++)); do
     [ "${args[i]}" = -sse-script ] && script=${args[i + 1]}
 done
 binary=${args[${#args[@]} - 1]}
+
+# The arguments, NUL-separated, so that ct/check-checkct.sh can rerun the
+# same analysis without parsing cargo-checkct's output.
+[ -n "$script" ] && printf '%s\0' "$@" >"$script.args"
 
 # The stub as cargo-checkct writes it for x86-64.
 zero_stub=$'replace opcode 0f a2 by\n    rax := 0\n    rbx := 0\n    rcx := 0\n    rdx := 0\nend'

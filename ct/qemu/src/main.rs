@@ -1,23 +1,31 @@
-//! Bare-metal harness for `Ring::mul` under QEMU.
+//! Bare-metal harness for `Ring::mul` and `Ring::mul_vartime` under QEMU.
 //!
 //! Runs on `riscv32i-unknown-none-elf` (QEMU `virt`) and `thumbv7m-none-eabi`
 //! (QEMU `mps2-an385`, a Cortex-M3), and prints, for the HQC and BIKE ring
 //! lengths:
 //!
-//! - **instructions** retired by one `Ring::mul`. QEMU runs with
+//! - **instructions** retired by one `Ring::mul`, and by one
+//!   `Ring::mul_vartime` on the same operands. QEMU runs with
 //!   `-icount shift=0`, so its virtual clock advances by one nanosecond per
 //!   instruction. On RISC-V the harness reads `minstret`, which then counts
 //!   exactly. On the Cortex-M3 it reads SysTick, clocked at 25 MHz, so the
 //!   count has a resolution of 40 instructions. These are instruction
 //!   counts, not cycles: QEMU does not model pipelines or memory.
-//! - **stack** used by the call, in bytes, measured by filling the free
+//! - **stack** used by each call, in bytes, measured by filling the free
 //!   stack with a pattern before the call and finding the lowest word that
 //!   changed.
 //!
 //! Before timing, it checks the product on the target against two
 //! identities: multiplying by `x` is a one-bit rotation, and
-//! `a (b + c) = a b + a c`. Output goes through semihosting; the exit status
-//! is 0 only if every check passed. Run it with `ct/check-qemu.sh`.
+//! `a (b + c) = a b + a c`. It also checks that `Ring::mul_vartime` gives
+//! the same product as `Ring::mul`. Output goes through semihosting; the
+//! exit status is 0 only if every check passed. Run it with
+//! `ct/check-qemu.sh`.
+//!
+//! At every length the measured `Ring::mul_vartime` must take at most 2/3
+//! of the instructions of the measured `Ring::mul`: its table base case
+//! takes about half as many, so a call that runs the masked base case
+//! instead fails.
 
 #![no_std]
 #![no_main]
@@ -165,7 +173,9 @@ fn run() -> bool {
     let bufs = unsafe { &mut *addr_of_mut!(BUFFERS) };
     let mut state = 0x9e37_79b9_7f4a_7c15u64;
     let mut ok = true;
-    print_line(format_args!("r,words,instructions,stack_bytes"));
+    print_line(format_args!(
+        "r,words,instructions,stack_bytes,vartime_instructions,vartime_stack_bytes"
+    ));
     for &r in &LENGTHS {
         let ring = Ring::new(r).unwrap_or_else(|_| fail("invalid r"));
         let w = ring.words();
@@ -211,7 +221,30 @@ fn run() -> bool {
         mul(&ring, t, a, b, scratch);
         let instructions = counter::read() - start;
         let stack = sp.saturating_sub(lowest_touched());
-        print_line(format_args!("{r},{w},{instructions},{stack}"));
+
+        // The same product by mul_vartime, b public.
+        paint_stack();
+        let sp = stack_pointer();
+        let start = counter::read();
+        if ring.mul_vartime(u, a, b, scratch).is_err() {
+            fail("Ring::mul_vartime returned an error");
+        }
+        let vartime = counter::read() - start;
+        let vartime_stack = sp.saturating_sub(lowest_touched());
+        if t != u {
+            print_line(format_args!("r = {r}: mul_vartime != mul"));
+            ok = false;
+        }
+        if 3 * vartime > 2 * instructions {
+            print_line(format_args!(
+                "r = {r}: mul_vartime took {vartime} instructions, more than 2/3 of \
+                 the {instructions} of mul"
+            ));
+            ok = false;
+        }
+        print_line(format_args!(
+            "{r},{w},{instructions},{stack},{vartime},{vartime_stack}"
+        ));
     }
     ok &= other_operations(bufs, &mut state);
     ok

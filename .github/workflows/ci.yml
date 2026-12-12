@@ -136,10 +136,11 @@ jobs:
   # Line coverage of src/, measured with cargo-llvm-cov over every test
   # target (--all-targets: unit, integration and example tests) in the debug
   # profile. Each build must cover 100% of the lines it compiles: the
-  # default build (run-time selection, which has clmul.rs, toom.rs and
-  # karatsuba.rs; the runner's CPU must have PCLMULQDQ, and the tests force
-  # the portable fallback on one thread to cover it), the forced portable
-  # build (toom.rs and karatsuba.rs, no clmul.rs) and the PCLMULQDQ build
+  # default build (run-time selection, which has clmul.rs, toom.rs,
+  # table.rs and karatsuba.rs; the runner's CPU must have PCLMULQDQ, and the
+  # tests force the portable fallback on one thread to cover it), the forced
+  # portable build (toom.rs, table.rs and karatsuba.rs, no clmul.rs) and the
+  # PCLMULQDQ build
   # (compile-time selection, which has clmul.rs). They use separate target
   # directories, so their profiles cannot mix. Each run proves its mode: a
   # test fails unless the build selects the base case in
@@ -164,7 +165,7 @@ jobs:
           grep -q -w pclmulqdq /proc/cpuinfo || { echo "this runner has no PCLMULQDQ"; exit 1; }
           cargo llvm-cov --locked --all-targets --fail-under-lines 100 --lcov --output-path default.info \
             || { echo "default build: line coverage below 100% or a test failed"; exit 1; }
-          for f in clmul toom karatsuba; do
+          for f in clmul toom table karatsuba; do
             grep -q "/src/$f\\.rs$" default.info || { echo "default report lacks src/$f.rs"; exit 1; }
           done
           grep -q '^FN:.*5Clmul6detect' default.info || { echo "default report lacks Clmul::detect"; exit 1; }
@@ -177,6 +178,7 @@ jobs:
             || { echo "portable build: line coverage below 100% or a test failed"; exit 1; }
           grep -q '/src/toom\.rs$' portable.info || { echo "portable report lacks src/toom.rs"; exit 1; }
           grep -q '/src/karatsuba\.rs$' portable.info || { echo "portable report lacks src/karatsuba.rs"; exit 1; }
+          grep -q '/src/table\.rs$' portable.info || { echo "portable report lacks src/table.rs"; exit 1; }
           if grep -q '/src/clmul\.rs$' portable.info; then echo "portable report has src/clmul.rs"; exit 1; fi
         env:
           RUSTFLAGS: -Dwarnings --cfg qc_ring_backend="portable"
@@ -325,6 +327,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install
+      - run: rustup component add llvm-tools
       - run: rustup target add thumbv7m-none-eabi riscv32i-unknown-none-elf
       - uses: Ledger-Donjon/cargo-checkct@85271e5ce9eab9ba895c62c8b5d4129810a635a0 # main, 2026-10-08
         with:
