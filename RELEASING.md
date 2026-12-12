@@ -90,8 +90,8 @@ immutable release, and users may already have fetched it.
   `gh attestation verify` on it, with and without `--bundle`. Also check
   that the `.intoto.jsonl` asset is the verified bundle's envelope:
   `jq -c .dsseEnvelope qc-ring-X.Y.Z.crate.sigstore.json` must print
-  exactly its contents. If all pass, there is nothing to do. If anything is wrong, release a new patch
-  version.
+  exactly its contents. If all pass, there is nothing to do. If anything
+  is wrong, release a new patch version.
 - After 30 days, if crates.io has the version but no GitHub release was
   ever published for the tag, delete the tag and push it again on the
   same commit. The new run rebuilds the `.crate`, which is reproducible,

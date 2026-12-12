@@ -299,10 +299,10 @@ pub(crate) fn schoolbook(out: &mut [u64], a: &[u64], b: &[u64], last: u64) {
 /// the row loop carries no dependency, so the compiler can unroll and
 /// vectorize it.
 ///
-/// Each mask passes through [`hint::black_box`], so the optimizer cannot see that
-/// it is all zeros or all ones and turn the masked XOR back into a branch or
-/// a conditional select. The masked words are not barriered: once the mask is
-/// opaque there is nothing left to specialize on, and a barrier per word
+/// Each mask passes through [`hint::black_box`], so the optimizer cannot see
+/// that it is all zeros or all ones and turn the masked XOR back into a branch
+/// or a conditional select. The masked words are not barriered: once the mask
+/// is opaque there is nothing left to specialize on, and a barrier per word
 /// would block vectorization. `black_box` is best effort, which is why the
 /// compiled code is still checked (see the crate documentation).
 #[cfg(target_pointer_width = "64")]

@@ -51,14 +51,15 @@
 //!
 //! Classes are interleaved at random. Inputs are prepared in batches of
 //! [`BATCH`] before timing, each written into its own table slot in the same
-//! way whatever its class, so that both classes reach the timed call
-//! through the same memory accesses. Welch's t statistic is computed on all samples and below several
-//! percentile cut-offs.
+//! way whatever its class, so that both classes reach the timed call through
+//! the same memory accesses. Welch's t statistic is computed on all samples and
+//! below several percentile cut-offs.
 //!
-//! |t| > 4.5, the threshold common in leakage assessment, counts as a leak. A cut-off with fewer than
-//! [`MIN_PER_CLASS`] samples in either class, or an undefined statistic, is
-//! skipped; if every cut-off is skipped the run is inconclusive. A pass shows
-//! only that this machine, compiler and sample count detected no leak.
+//! |t| > 4.5, the threshold common in leakage assessment, counts as a leak. A
+//! cut-off with fewer than [`MIN_PER_CLASS`] samples in either class, or an
+//! undefined statistic, is skipped; if every cut-off is skipped the run is
+//! inconclusive. A pass shows only that this machine, compiler and sample count
+//! detected no leak.
 //!
 //! Run on an idle machine:
 //! `cargo run --release --example ct_timing -- [r] [samples] [[op:]mode] [weight] [scrub|-] [dit]`,
@@ -215,7 +216,8 @@ enum Verdict {
     Inconclusive,
 }
 
-/// Welch's t, or `None` if either class is too small or the value is not finite.
+/// Welch's t, or `None` if either class is too small or the value is not
+/// finite.
 fn welch_t(x: &[f64], y: &[f64]) -> Option<f64> {
     if x.len() < MIN_PER_CLASS || y.len() < MIN_PER_CLASS {
         return None;

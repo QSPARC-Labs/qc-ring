@@ -64,14 +64,18 @@ RV32I and x86-64 in `mul`, `mul_acc`, `mul_vartime`, `mul_acc_vartime`,
 `square`, `square_n` and `invert`, in both cases with the right operand of
 `mul_vartime` and `mul_acc_vartime` public. Under QEMU on Cortex-M3 and RV32I,
 the products are checked at six ring lengths and `mul_vartime` must take at most
-2/3 of the instructions of `mul`. Timing tests on one x86-64 CPU detect no leak:
-for the other operations on the code before `mul_vartime` was added
-(2026-12-10), and for `mul_vartime` and `mul_acc_vartime` in the portable build
-on 2026-12-11, before their table wipe moved into `Drop`. Version 0.1.0 timed an
-all-zero operand differently from a random one on one AArch64 CPU; the cause is
-unresolved and that result has not been retested. See the crate documentation
-for what has and has not been checked before using it on secret data, and
-[SECURITY.md](SECURITY.md) for how to report a vulnerability.
+2/3 of the instructions of `mul`. Timing tests on one x86-64 CPU (2026-12-11 and
+2026-12-12) detect no leak, with one exception: in the portable build, `invert`
+timed an all-zero input differently from random ones at the CPU's normal clock,
+and not with turbo off and the P-state limits set to base speed. The likely
+cause is the CPU's frequency scaling (the Hertzbleed effect), which
+constant-time code does not prevent. Version 0.1.0 timed an all-zero operand
+differently from a random one on one AArch64 CPU. On 2026-12-11, 12 CI runs on
+shared Apple virtual machines, with a harness that prepares both classes the
+same way and on revisions before `mul_vartime`, found no leak in that case,
+which is weak evidence. See the crate documentation for what has and has not
+been checked before using it on secret data, and [SECURITY.md](SECURITY.md) for
+how to report a vulnerability.
 
 ## Minimum Supported Rust Version
 
