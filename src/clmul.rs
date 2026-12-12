@@ -194,6 +194,22 @@ pub(crate) fn mul_pieces(
     karatsuba::mul_pieces(a, b, last, scratch, Clmul::new(), add);
 }
 
+/// [`mul_pieces`] for a public `b`: the same product, since the carry-less
+/// multiply is as fast with either operand public.
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+    all(target_arch = "aarch64", target_feature = "aes")
+))]
+pub(crate) fn mul_pieces_vartime(
+    a: &[u64],
+    b: &[u64],
+    last: u64,
+    scratch: &mut [u64],
+    add: impl FnMut(usize, &[u64]),
+) {
+    mul_pieces(a, b, last, scratch, add);
+}
+
 /// Passes the product `a * b` to `add` in pieces, as `toom::mul_pieces`
 /// does: Karatsuba over this base case if the CPU has the instruction, and
 /// `toom::mul_pieces` over the portable one if not. The branch depends only
@@ -213,6 +229,27 @@ pub(crate) fn mul_pieces(
     match Clmul::detect() {
         Some(clmul) => karatsuba::mul_pieces(a, b, last, scratch, clmul, add),
         None => toom::mul_pieces(a, b, last, scratch, add),
+    }
+}
+
+/// [`mul_pieces`] for a public `b`: Karatsuba over this base case if the
+/// CPU has the instruction, as for [`mul_pieces`], and
+/// `toom::mul_pieces_vartime` over the table base case if not, in place of
+/// the portable one. The branch depends only on the CPU.
+#[cfg(not(any(
+    all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+    all(target_arch = "aarch64", target_feature = "aes")
+)))]
+pub(crate) fn mul_pieces_vartime(
+    a: &[u64],
+    b: &[u64],
+    last: u64,
+    scratch: &mut [u64],
+    add: impl FnMut(usize, &[u64]),
+) {
+    match Clmul::detect() {
+        Some(clmul) => karatsuba::mul_pieces(a, b, last, scratch, clmul, add),
+        None => toom::mul_pieces_vartime(a, b, last, scratch, add),
     }
 }
 
@@ -548,23 +585,33 @@ pub(crate) mod tests {
 
     /// A product through the public API runs the kernel exactly when this
     /// build and CPU select it, so a run that reports the carry-less
-    /// multiply has also executed it.
+    /// multiply has also executed it. The same holds for the product with
+    /// a public operand.
     #[test]
     fn product_runs_the_selected_kernel() {
-        assert_eq!(
-            kernel_runs(),
-            super::selected_base_case() != "dispatch-portable"
-        );
+        let selected = super::selected_base_case() != "dispatch-portable";
+        assert_eq!(kernel_runs(), selected);
+        assert_eq!(vartime_kernel_runs(), selected);
     }
 
     /// Whether `Ring::mul` on this thread calls the kernel.
     fn kernel_runs() -> bool {
+        calls_kernel(crate::Ring::mul)
+    }
+
+    /// Whether `Ring::mul_vartime` on this thread calls the kernel.
+    fn vartime_kernel_runs() -> bool {
+        calls_kernel(crate::Ring::mul_vartime)
+    }
+
+    /// Whether the product `f` on this thread calls the kernel.
+    fn calls_kernel(f: crate::ProductFn) -> bool {
         let ring = crate::Ring::new(12323).unwrap();
         let a = vec![0x9e37_79b9_7f4a_7c15; ring.words()];
         let mut out = vec![0; ring.words()];
         let mut scratch = vec![0; ring.scratch_words()];
         let before = KERNEL_CALLS.get();
-        ring.mul(&mut out, &a, &a, &mut scratch).unwrap();
+        f(&ring, &mut out, &a, &a, &mut scratch).unwrap();
         KERNEL_CALLS.get() > before
     }
 
@@ -647,12 +694,17 @@ pub(crate) mod tests {
             assert!(!portable_forced());
         }
 
-        /// The override keeps the product off the kernel, and the tests
-        /// name it.
+        /// The override keeps the products off the kernel, `mul_vartime`
+        /// takes the table base case instead, and the tests name it.
         #[test]
         fn portable_skips_the_kernel() {
+            use crate::table::tests::TABLE_CALLS;
             assert!(portable(|| {
-                !super::kernel_runs() && super::super::selected_base_case() == "dispatch-portable"
+                let before = TABLE_CALLS.get();
+                !super::kernel_runs()
+                    && !super::vartime_kernel_runs()
+                    && TABLE_CALLS.get() > before
+                    && super::super::selected_base_case() == "dispatch-portable"
             }));
         }
 
@@ -688,8 +740,9 @@ pub(crate) mod tests {
             assert!(both(277).0 < both(277).1);
         }
 
-        /// `Ring::mul`, `mul_acc` and `invert` give the same results over
-        /// both base cases.
+        /// `Ring::mul`, `mul_acc`, `mul_vartime`, `mul_acc_vartime` and
+        /// `invert` give the same results over both base cases, the table
+        /// base case included.
         #[test]
         fn base_cases_agree_through_the_ring() {
             use crate::Ring;
@@ -713,6 +766,13 @@ pub(crate) mod tests {
                     ring.mul(&mut product, &a, &b, &mut scratch).unwrap();
                     let mut sum = c.clone();
                     ring.mul_acc(&mut sum, &a, &b, &mut scratch).unwrap();
+                    let mut vartime = vec![0; w];
+                    ring.mul_vartime(&mut vartime, &a, &b, &mut scratch)
+                        .unwrap();
+                    let mut vartime_sum = c.clone();
+                    ring.mul_acc_vartime(&mut vartime_sum, &a, &b, &mut scratch)
+                        .unwrap();
+                    assert_eq!((&vartime, &vartime_sum), (&product, &sum), "r = {r}");
                     let mut inverse = vec![0; w];
                     let invertible = ring.invert(&mut inverse, &a, &mut scratch);
                     (product, sum, inverse, invertible)

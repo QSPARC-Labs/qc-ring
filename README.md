@@ -13,9 +13,10 @@ behind quasi-cyclic code-based cryptography such as HQC and BIKE.
 
 ## About
 
-- Multiply (`mul`, `mul_acc`), square (`square`, `square_n`), invert
-  (`invert`, for BIKE-style `r`), and convert to and from bytes, for any
-  `r >= 1` whose buffers fit in memory.
+- Multiply (`mul`, `mul_acc`, and `mul_vartime`, `mul_acc_vartime`, whose
+  right operand `public_b` must be public), square (`square`, `square_n`),
+  invert (`invert`, for BIKE-style `r`), and convert to and from bytes, for
+  any `r >= 1` whose buffers fit in memory.
 - `no_std`, no allocation. Uses the CPU's carry-less multiply (PCLMULQDQ on
   x86-64, PMULL on AArch64):
   - with no check, in builds that enable it (`-C target-feature=+pclmulqdq`,
@@ -54,15 +55,23 @@ generation.
 This crate has not been independently audited. **USE AT YOUR OWN RISK!**
 
 It is designed to run in time independent of operand values, with no
-integer multiply or divide instructions. Valgrind Memcheck finds no
-operand-dependent branch or memory access on x86-64 and i686, BINSEC finds
-none in the compiled code for Cortex-M3, RV32I and x86-64, and timing tests
-on one x86-64 CPU (2026-12-10) detect no leak. Version 0.1.0 timed an
-all-zero operand differently from a random one on one AArch64 CPU; the
-cause is unresolved and that result has not been retested. See the crate
-documentation for what has and has not been checked before using it on
-secret data, and [SECURITY.md](SECURITY.md) for how to report a
-vulnerability.
+integer multiply or divide instructions. The exception is the right
+operand of `mul_vartime` and `mul_acc_vartime`, which must be public.
+On the current code (2026-12-11), Valgrind Memcheck finds no operand-dependent
+branch or memory address on x86-64 and i686 in the arithmetic operations and the
+byte conversions, and BINSEC finds none in the compiled code for Cortex-M3,
+RV32I and x86-64 in `mul`, `mul_acc`, `mul_vartime`, `mul_acc_vartime`,
+`square`, `square_n` and `invert`, in both cases with the right operand of
+`mul_vartime` and `mul_acc_vartime` public. Under QEMU on Cortex-M3 and RV32I,
+the products are checked at six ring lengths and `mul_vartime` must take at most
+2/3 of the instructions of `mul`. Timing tests on one x86-64 CPU detect no leak:
+for the other operations on the code before `mul_vartime` was added
+(2026-12-10), and for `mul_vartime` and `mul_acc_vartime` in the portable build
+on 2026-12-11, before their table wipe moved into `Drop`. Version 0.1.0 timed an
+all-zero operand differently from a random one on one AArch64 CPU; the cause is
+unresolved and that result has not been retested. See the crate documentation
+for what has and has not been checked before using it on secret data, and
+[SECURITY.md](SECURITY.md) for how to report a vulnerability.
 
 ## Minimum Supported Rust Version
 

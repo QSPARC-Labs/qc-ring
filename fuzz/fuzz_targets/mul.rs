@@ -1,5 +1,6 @@
-//! `mul` and `mul_acc` against the naive product, with dirty padding, a
-//! dirty output and scratch longer than needed.
+//! `mul`, `mul_acc`, `mul_vartime` and `mul_acc_vartime` against the naive
+//! product, with dirty padding, a dirty output and scratch longer than
+//! needed.
 
 #![no_main]
 
@@ -33,5 +34,20 @@ fuzz_target!(|data: &[u8]| {
         .map(|(x, y)| x ^ y)
         .collect();
     assert_eq!(sum, expected, "mul_acc, r = {}", ring.r());
+    assert_scratch(&scratch, used);
+
+    // The same products with b as the public operand.
+    scratch.fill(SENTINEL);
+    out.fill(u64::MAX);
+    ring.mul_vartime(&mut out, &a, &b, &mut scratch)
+        .expect("lengths are right");
+    assert_eq!(out, product, "mul_vartime, r = {}", ring.r());
+    assert_scratch(&scratch, used);
+
+    scratch.fill(SENTINEL);
+    let mut sum = acc.clone();
+    ring.mul_acc_vartime(&mut sum, &a, &b, &mut scratch)
+        .expect("lengths are right");
+    assert_eq!(sum, expected, "mul_acc_vartime, r = {}", ring.r());
     assert_scratch(&scratch, used);
 });

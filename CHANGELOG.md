@@ -21,6 +21,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is the crate's only `unsafe` code.
 - HQC and BIKE examples in the crate docs.
 - `Hash` for `Ring`, `Error` and `Buffer`.
+- `Ring::mul_vartime` and `Ring::mul_acc_vartime`, for products whose right
+  operand is public, as every product in HQC has. Where the portable base
+  case would run, their base case reads a table at addresses that depend on
+  that operand: about 5 times faster than `mul` on x86-64. Where the
+  carry-less multiply runs, they are `mul` and `mul_acc`. The right operand
+  must not be secret.
 
 ### Changed
 - `Ring::square_n` gathers each output word from its source bits for odd
@@ -50,6 +56,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Check the new `square_n` and `invert` with Memcheck, BINSEC and timing
   tests, including a planted branch in the gather, which both tools
   reported.
+- Check `mul_vartime` and `mul_acc_vartime` with Memcheck, with the left
+  operand secret and the right one public, and time them on x86-64 (no
+  leak detected). A control that passes a secret right operand must be
+  reported in the table base case wherever it runs, and not where the
+  carry-less multiply runs. ct/check-checkct.sh checks the same with
+  BINSEC.
+- Where the table base case runs, Callgrind (after Memcheck) and BINSEC must
+  each see every `mul_vartime` and `mul_acc_vartime` call they check run it, and
+  no other checked entry that must be secure run it (the secret-exponent control
+  only up to its first leak), so that a build that sends them to the masked base
+  case fails. The QEMU harness requires each measured `mul_vartime` to take at
+  most 2/3 of the instructions of `mul`.
+- The Memcheck and BINSEC controls must now be reported for the intended
+  reason and in the intended function, and every BINSEC entry point that
+  must be secure must also return normally, rather than end in the panic
+  handler, in a second BINSEC run that must exit with success.
 - The timing harness stages inputs the same way for both classes and sets
   DIT explicitly on AArch64. The Memcheck, BINSEC and CI timing checks
   fail when the expected base case, entry points or controls are missing.

@@ -14,7 +14,8 @@
 //! The linear passes are kept out of line: inlined, each copy is unrolled,
 //! which on Cortex-M3 made the library 6 KB larger and no faster.
 
-use crate::karatsuba::{self, Portable, checked_sum};
+use crate::karatsuba::{self, BaseCase, Portable, checked_sum};
+use crate::table::PublicTable;
 
 /// Operand length, in 64-bit words, from which Toom-3 is used; shorter
 /// operands go to Karatsuba. Rust 1.100.1, release, at the HQC and BIKE
@@ -91,14 +92,28 @@ pub(crate) const fn pieces_scratch_words(n: usize) -> Option<usize> {
 /// Contract as for [`karatsuba::mul`]: `a.len() == b.len() == n`,
 /// `out.len() == 2 * n`, `scratch.len() >= scratch_words(n)`, and the last
 /// word of each operand is read through `last`. Scratch contents on return
-/// are unspecified and may hold values derived from the operands.
-pub(crate) fn mul(out: &mut [u64], a: &[u64], b: &[u64], last: u64, scratch: &mut [u64]) {
+/// are unspecified and may hold values derived from the operands. Operands
+/// of at most `B::WORDS` words go to `base`, which must stop the recursion
+/// where [`Portable`] does, since [`scratch_words`] is computed for it.
+///
+/// `a` is split, evaluated and summed apart from `b`, so every operand that
+/// reaches `base` on the left is made of words of `a` only, by XOR and
+/// shifts by public amounts, and every one on the right of words of `b`.
+pub(crate) fn mul<B: BaseCase>(
+    out: &mut [u64],
+    a: &[u64],
+    b: &[u64],
+    last: u64,
+    scratch: &mut [u64],
+    base: B,
+) {
+    const { assert!(B::WORDS == Portable::WORDS) };
     let n = a.len();
     debug_assert_eq!(b.len(), n);
     debug_assert_eq!(out.len(), 2 * n);
 
     if n < TOOM_WORDS {
-        karatsuba::mul(out, a, b, last, scratch, Portable);
+        karatsuba::mul(out, a, b, last, scratch, base);
         return;
     }
 
@@ -115,13 +130,13 @@ pub(crate) fn mul(out: &mut [u64], a: &[u64], b: &[u64], last: u64, scratch: &mu
     // and W(1) to the 2k words between them.
     let (w0, rest) = out.split_at_mut(2 * k);
     let (p1, w4) = rest.split_at_mut(2 * k);
-    mul(w0, a0, b0, u64::MAX, scratch);
-    mul(w4, a2, b2, last, scratch);
+    mul(w0, a0, b0, u64::MAX, scratch, base);
+    mul(w4, a2, b2, last, scratch, base);
 
     let (px, rest) = scratch.split_at_mut(2 * k + 2);
     let (px1, rest) = rest.split_at_mut(2 * k + 2);
     let (e, rest) = rest.split_at_mut(2 * k + 2);
-    evaluated_products(p1, px, px1, e, a, b, k, last, rest);
+    evaluated_products(p1, px, px1, e, a, b, k, last, rest, base);
 
     // Interpolation. Over GF(2), (x + 1)^2 = x^2 + 1 and
     // (x + 1)^3 = x^3 + x^2 + x + 1, so
@@ -174,6 +189,38 @@ pub(crate) fn mul_pieces(
     b: &[u64],
     last: u64,
     scratch: &mut [u64],
+    add: impl FnMut(usize, &[u64]),
+) {
+    pieces(a, b, last, scratch, Portable, add);
+}
+
+/// [`mul_pieces`] for a public `b`, over the table base case
+/// ([`crate::table`]): memory addresses depend on `b`, and only on the
+/// pieces of `b`, never on `a` (see [`mul`]). The table lives on this
+/// function's stack and is wiped when it is dropped, on return or on a
+/// panic that unwinds.
+pub(crate) fn mul_pieces_vartime(
+    a: &[u64],
+    b: &[u64],
+    last: u64,
+    scratch: &mut [u64],
+    add: impl FnMut(usize, &[u64]),
+) {
+    // The rows are products of pieces of `a`, which may be secret; the
+    // table's `Drop` wipes them.
+    let table = PublicTable::new();
+    pieces(a, b, last, scratch, &table, add);
+}
+
+/// [`mul_pieces`] over `base`. Inlined into both callers, so that each
+/// holds the whole top level and the generic adds no stack frame.
+#[inline(always)]
+fn pieces<B: BaseCase>(
+    a: &[u64],
+    b: &[u64],
+    last: u64,
+    scratch: &mut [u64],
+    base: B,
     mut add: impl FnMut(usize, &[u64]),
 ) {
     let n = a.len();
@@ -181,7 +228,7 @@ pub(crate) fn mul_pieces(
 
     if n < TOOM_WORDS {
         let (product, rest) = scratch.split_at_mut(2 * n);
-        mul(product, a, b, last, rest);
+        mul(product, a, b, last, rest, base);
         add(0, product);
         return;
     }
@@ -196,7 +243,7 @@ pub(crate) fn mul_pieces(
     let (px, rest) = rest.split_at_mut(2 * k + 2);
     let (px1, rest) = rest.split_at_mut(2 * k + 2);
     let (e, rest) = rest.split_at_mut(2 * k + 2);
-    evaluated_products(p1, px, px1, e, a, b, k, last, rest);
+    evaluated_products(p1, px, px1, e, a, b, k, last, rest, base);
 
     // W(0) and W(infinity), in turn in the space of the evaluations: each is
     // added to the result and taken out of the other three products, which
@@ -206,13 +253,13 @@ pub(crate) fn mul_pieces(
     //   W(x + 1) + w0 + (x^4 + 1) w4   = (x + 1) w1 + (x^2 + 1) w2
     //                                    + (x^3 + x^2 + x + 1) w3.
     let w0 = &mut e[..2 * k];
-    mul(w0, a0, b0, u64::MAX, rest);
+    mul(w0, a0, b0, u64::MAX, rest, base);
     xor_into(p1, w0);
     xor_into(px, w0);
     xor_into(px1, w0);
     add(0, w0);
     let w4 = &mut e[..2 * m];
-    mul(w4, a2, b2, last, rest);
+    mul(w4, a2, b2, last, rest, base);
     xor_into(p1, w4);
     add_shifted::<4>(px, w4);
     xor_into(px1, w4);
@@ -251,7 +298,7 @@ pub(crate) fn mul_pieces(
     clippy::too_many_arguments,
     reason = "the buffers of one Toom-3 level, kept apart for the borrow checker"
 )]
-fn evaluated_products(
+fn evaluated_products<B: BaseCase>(
     p1: &mut [u64],
     px: &mut [u64],
     px1: &mut [u64],
@@ -261,6 +308,7 @@ fn evaluated_products(
     k: usize,
     last: u64,
     scratch: &mut [u64],
+    base: B,
 ) {
     let (a0, a12) = a.split_at(k);
     let (a1, a2) = a12.split_at(k);
@@ -271,12 +319,12 @@ fn evaluated_products(
     // W(1), from A(1) = a0 + a1 + a2.
     evaluate_at_one(&mut ea[..k], a0, a1, a2, last);
     evaluate_at_one(&mut eb[..k], b0, b1, b2, last);
-    mul(p1, &ea[..k], &eb[..k], u64::MAX, scratch);
+    mul(p1, &ea[..k], &eb[..k], u64::MAX, scratch, base);
 
     // W(x), from A(x) = a0 + x a1 + x^2 a2, of k + 1 words.
     evaluate_at_x(ea, a0, a1, a2, last);
     evaluate_at_x(eb, b0, b1, b2, last);
-    mul(px, ea, eb, u64::MAX, scratch);
+    mul(px, ea, eb, u64::MAX, scratch, base);
 
     // W(x + 1), from A(x + 1) = a0 + (x + 1) a1 + (x^2 + 1) a2
     // = A(x) + a1 + a2.
@@ -284,7 +332,7 @@ fn evaluated_products(
     xor_masked(ea, a2, last);
     xor_into(eb, b1);
     xor_masked(eb, b2, last);
-    mul(px1, ea, eb, u64::MAX, scratch);
+    mul(px1, ea, eb, u64::MAX, scratch, base);
 }
 
 /// Sets `e = p0 + p1 + p2`, the value at 1; `p2` may be shorter, and its
@@ -486,7 +534,7 @@ mod tests {
                 // contents.
                 let mut got = vec![u64::MAX; 2 * n];
                 let mut scratch = vec![0x5555_5555_5555_5555u64; scratch_words(n).unwrap()];
-                mul(&mut got, &a, &b, last, &mut scratch);
+                mul(&mut got, &a, &b, last, &mut scratch, Portable);
                 let want = reference(&masked(&a, last), &masked(&b, last));
                 assert_eq!(got, want, "n = {n}, last = {last:#x}");
             }
@@ -497,7 +545,7 @@ mod tests {
             let ones = vec![u64::MAX; n];
             let mut got = vec![0; 2 * n];
             let mut scratch = vec![u64::MAX; scratch_words(n).unwrap()];
-            mul(&mut got, &ones, &ones, u64::MAX, &mut scratch);
+            mul(&mut got, &ones, &ones, u64::MAX, &mut scratch, Portable);
             assert_eq!(got, reference(&ones, &ones), "all ones, n = {n}");
         }
     }

@@ -1,11 +1,13 @@
-//! Rough timing of `Ring::mul`, `Ring::invert` and `Ring::square_n`; not a
-//! rigorous benchmark.
+//! Rough timing of `Ring::mul`, `Ring::mul_vartime`, `Ring::invert` and
+//! `Ring::square_n`; not a rigorous benchmark.
 //!
-//! Run with `cargo run --release --example bench [invert | square_n] [r ...]`.
-//! With no lengths it times `mul` at the HQC ring lengths, or `invert` or
-//! `square_n` (with `n = r / 2`) at the BIKE ring lengths. Prints the
-//! median of 201 runs, after 20 untimed ones, and the scratch size in
-//! bytes. Timings are comparable only between runs on the same machine.
+//! Run with
+//! `cargo run --release --example bench [vartime | invert | square_n] [r ...]`.
+//! With no lengths it times `mul` or `mul_vartime` at the HQC ring lengths,
+//! or `invert` or `square_n` (with `n = r / 2`) at the BIKE ring lengths.
+//! Prints the median of 201 runs, after 20 untimed ones, and the scratch
+//! size in bytes. Timings are comparable only between runs on the same
+//! machine.
 
 #![allow(
     clippy::integer_division_remainder_used,
@@ -19,7 +21,8 @@ fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let invert = args.first().is_some_and(|a| a == "invert");
     let square_n = args.first().is_some_and(|a| a == "square_n");
-    if invert || square_n {
+    let vartime = args.first().is_some_and(|a| a == "vartime");
+    if invert || square_n || vartime {
         args.remove(0);
     }
     let lengths: Vec<usize> = args
@@ -65,6 +68,9 @@ fn main() {
                 core::hint::black_box(invertible.expect("lengths match"));
             } else if square_n {
                 ring.square_n(&mut out, &a, r / 2).expect("lengths match");
+            } else if vartime {
+                ring.mul_vartime(&mut out, &a, &b, &mut scratch)
+                    .expect("lengths match");
             } else {
                 ring.mul(&mut out, &a, &b, &mut scratch)
                     .expect("lengths match");

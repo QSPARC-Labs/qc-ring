@@ -24,6 +24,13 @@ const _: () = assert!(BASE_WORDS >= 1 && BASE_WORDS <= 8);
 
 /// The product of operands of at most [`BaseCase::WORDS`] words, where the
 /// recursion of [`mul`] stops.
+///
+/// `a` is always made of words of the left operand of the top-level
+/// product, and `b` of the right one: every level of the recursion, here
+/// and in `toom`, splits and sums each operand on its own, by XOR and
+/// shifts by public amounts. The table base case (`crate::table`), whose
+/// memory addresses depend on `b`, relies on this to keep a secret left
+/// operand out of them.
 pub(crate) trait BaseCase: Copy {
     /// Longest operand, in 64-bit words.
     const WORDS: usize;

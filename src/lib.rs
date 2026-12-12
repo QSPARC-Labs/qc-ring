@@ -9,6 +9,9 @@
 //! All on caller-provided buffers, with no allocation:
 //!
 //! - [`Ring::mul`] and [`Ring::mul_acc`]: `out = a b` and `out = out + a b`.
+//! - [`Ring::mul_vartime`] and [`Ring::mul_acc_vartime`]: the same, when
+//!   `b` is public, faster where the portable base case would run. Memory
+//!   addresses depend on `b`.
 //! - [`Ring::square`] and [`Ring::square_n`]: `a^2` and `a^(2^n)`, which
 //!   only move coefficients and need no scratch.
 //! - [`Ring::invert`]: `a^-1`, for prime `r` with 2 primitive mod `r`, as
@@ -53,9 +56,10 @@
 //! from which `h` is expanded, and `s = x + h y`. Encryption computes
 //! `u = r1 + h r2` and `v`, the encoded message plus `s r2 + e`, truncated.
 //! [`Ring::mul_acc`] adds a product into a buffer that already holds the
-//! other terms, so each product is one call. Expanding `h`, sampling the
-//! sparse vectors, encoding the message and truncating `v` are up to the
-//! scheme.
+//! other terms, so each product is one call, and since `h` and `s` are
+//! public, [`Ring::mul_acc_vartime`] can take them as its public operand.
+//! Expanding `h`, sampling the sparse vectors, encoding the message and
+//! truncating `v` are up to the scheme.
 //!
 //! ```
 //! use qc_ring::Ring;
@@ -78,9 +82,10 @@
 //! r1[0] = 0b10;
 //! r2[0] = 1;
 //!
-//! // u = r1 + h r2: start from r1, then add the product.
+//! // u = r1 + h r2: start from r1, then add the product. h is public,
+//! // r2 secret.
 //! let mut u = r1;
-//! HQC1.mul_acc(&mut u, &h, &r2, &mut scratch)?;
+//! HQC1.mul_acc_vartime(&mut u, &r2, &h, &mut scratch)?;
 //! assert_eq!(u[0], 0b111);
 //!
 //! let mut u_bytes = [0u8; HQC1.bytes()];
@@ -144,20 +149,21 @@
 //!   take one Karatsuba step over three 3-word combs, which fit in its
 //!   registers.
 //!
-//! Instructions and stack per `mul` under QEMU (Rust 1.100.1, release),
-//! and the scratch it needs on these 32-bit targets:
+//! Instructions and stack per `mul` under QEMU 8.2.2 (`ct/check-qemu.sh`,
+//! Rust 1.100.1, release, this version, 2026-12-11), and the scratch it
+//! needs on these 32-bit targets ([`Ring::scratch_words`]):
 //!
 //! | `r` | RV32I | Cortex-M3 | Stack, RV32I | Stack, Cortex-M3 | Scratch |
 //! |---|---|---|---|---|---|
-//! | 12323 | 3.52 M | 3.92 M | 1040 B | 1068 B | 5648 B |
-//! | 17669 | 5.91 M | 6.55 M | 1072 B | 1060 B | 8304 B |
-//! | 24659 | 9.37 M | 11.0 M | 1092 B | 1096 B | 11456 B |
-//! | 35851 | 17.2 M | 19.2 M | 1184 B | 1204 B | 16528 B |
-//! | 40973 | 20.4 M | 23.0 M | 1204 B | 1240 B | 18912 B |
-//! | 57637 | 33.5 M | 37.5 M | 1236 B | 1232 B | 26720 B |
+//! | 12323 | 3.53 M | 3.93 M | 1040 B | 1060 B | 5648 B |
+//! | 17669 | 5.92 M | 6.57 M | 1072 B | 1052 B | 8304 B |
+//! | 24659 | 9.41 M | 11.1 M | 1092 B | 1088 B | 11456 B |
+//! | 35851 | 17.3 M | 19.3 M | 1184 B | 1196 B | 16528 B |
+//! | 40973 | 20.4 M | 23.0 M | 1204 B | 1232 B | 18912 B |
+//! | 57637 | 33.6 M | 37.6 M | 1236 B | 1224 B | 26720 B |
 //!
-//! `invert` takes 62.8 M (RV32I) and 70.5 M (Cortex-M3) instructions at
-//! r = 12323, and 419 M and 475 M at r = 40973.
+//! In the same runs, `invert` took 63.0 M (RV32I) and 70.7 M (Cortex-M3)
+//! instructions at r = 12323, and 420 M and 476 M at r = 40973.
 //!
 //! These are instruction counts, not cycles: QEMU does not model the
 //! pipeline or memory of a real core.
@@ -200,7 +206,8 @@
 //! kernel compiled for the instruction.
 //!
 //! Median time per call on x86-64 (Intel Core Ultra 5 238V, Rust 1.100.1,
-//! one core pinned, 2026-12-10), from `examples/bench.rs`
+//! one core pinned, 2026-12-10, on the code before [`Ring::mul_vartime`]
+//! was added; not measured again since), from `examples/bench.rs`
 //! (`taskset -c 2 cargo run --release --example bench -- [invert | square_n] r...`,
 //! with `RUSTFLAGS="-C target-feature=+pclmulqdq"` for the second column);
 //! medians of repeated runs differed by up to 4%:
@@ -216,11 +223,52 @@
 //!
 //! The default build, which selects the base case at run time, was within
 //! 5% of the PCLMULQDQ build at each of these lengths (2026-12-11, same
-//! CPU, with other load on the machine), within the spread of repeated runs.
+//! CPU, with other load on the machine, also before [`Ring::mul_vartime`]),
+//! within the spread of repeated runs.
 //!
-//! `invert` takes 0.17, 0.47 and 0.93 ms at r = 12323, 24659 and 40973 with
-//! PCLMULQDQ, against 2.71, 9.24 and 19.2 ms without; with PCLMULQDQ,
-//! `square_n` is about 30% to 40% of it.
+//! In the same earlier runs, `invert` took 0.17, 0.47 and 0.93 ms at
+//! r = 12323, 24659 and 40973 with PCLMULQDQ, against 2.71, 9.24 and
+//! 19.2 ms without; with PCLMULQDQ, `square_n` was about 30% to 40% of it.
+//!
+//! ## Public operand
+//!
+//! [`Ring::mul_vartime`] and [`Ring::mul_acc_vartime`] run the same
+//! recursion as [`Ring::mul`] over another base case wherever the portable
+//! base case would run: in builds without the carry-less multiply, and in
+//! builds that select it at run time on CPUs without it. Where the
+//! carry-less multiply runs, they are [`Ring::mul`] and [`Ring::mul_acc`].
+//! For pieces `a` and `b` of up to 8 words (3 on 32-bit targets), the table
+//! base case fills a table with the 16 products of `a` by the polynomials
+//! of degree below 4, then, for each 4-bit window of `b` from the top,
+//! shifts the sum by 4 bits and adds the rows the windows select (the comb
+//! method with a window of 4 bits). The rows hold secret data; only their
+//! addresses depend on `b`. Every level of the recursion, Toom-3 and
+//! Karatsuba, splits, evaluates and sums the two operands separately, so
+//! the pieces of `b` are sums of shifted words of `public_b`, and public,
+//! and `a` only moves through XOR and shifts by public amounts. The table
+//! is built from the operand that may be secret, not indexed by it:
+//! building it from `public_b` and indexing it by `a` would cost the same
+//! but put the secret in the addresses. Words are 32 bits on 32-bit
+//! targets, as in the portable base case.
+//!
+//! Median time per call on x86-64 with the portable base case forced (same
+//! machine and method as above, this version, 2026-12-11, three runs of
+//! `bench [vartime] r...` each):
+//!
+//! | `r` | `mul`, portable | `mul_vartime`, portable |
+//! |---|---|---|
+//! | 12323 | 148 to 155 us | 27.2 to 27.4 us |
+//! | 17669 | 252 to 259 us | 50.2 to 51.8 us |
+//!
+//! That is 5.0 to 5.7 times faster, run by run. With PCLMULQDQ,
+//! `mul_vartime` is `mul`, and it timed the same in the default build
+//! (earlier the same day, before the table wipe moved into `Drop`). In the
+//! QEMU runs of the instruction table under Algorithm, `mul` took 1.89 to
+//! 2.17 times as many instructions as `mul_vartime` on RV32I and 2.13 to
+//! 2.36 times as many on Cortex-M3, at each of its six lengths. With both
+//! in one program the library code is 13.3 KB larger on RV32I (30,236
+//! bytes against 16,892 for the code before `mul_vartime`, both built the
+//! same day) and 11.5 KB larger on Cortex-M3 (27,898 against 16,378).
 //!
 //! ## Powers of two
 //!
@@ -231,16 +279,17 @@
 //! cryptography", CSCML 2020). The source positions are computed by
 //! additions mod `r`, not stored. [`Ring::invert`] squares repeatedly
 //! instead for exponents below 8, where that is cheaper. Median time of
-//! `square_n` with `n = r / 2` (`examples/bench.rs square_n`, same machine
-//! and builds as above), and instructions under QEMU:
+//! `square_n` with `n = r / 2` (`examples/bench.rs square_n`, same machine,
+//! builds and earlier code as the x86-64 table above, 2026-12-10), and
+//! instructions under QEMU (this version, 2026-12-11, as above):
 //!
 //! | `r` | x86-64 | RV32I | Cortex-M3 |
 //! |---|---|---|---|
-//! | 12323 | 6.9 us | 260 k | 335 k |
-//! | 24659 | 14.6 us | 521 k | 668 k |
-//! | 40973 | 25.1 us | 868 k | 1.11 M |
+//! | 12323 | 6.9 us | 260 k | 341 k |
+//! | 24659 | 14.6 us | 521 k | 680 k |
+//! | 40973 | 25.1 us | 868 k | 1.13 M |
 //!
-//! The time is the same with and without PCLMULQDQ.
+//! The time was the same with and without PCLMULQDQ.
 //!
 //! # Constant time
 //!
@@ -248,7 +297,12 @@
 //! [`Ring::square_n`], the public exponent `n`, never on operand values: no
 //! branches, early exits, or memory indices derived from operands, and no
 //! integer multiply or divide instructions, whose timing depends on their
-//! operands on some cores (such as Cortex-M3 and RV32I).
+//! operands on some cores (such as Cortex-M3 and RV32I). The one exception
+//! is the right operand `public_b` of [`Ring::mul_vartime`] and
+//! [`Ring::mul_acc_vartime`], which selects the table rows that their table
+//! base case reads: it must be public, and the checks below mark it so.
+//! Their left operand, and `out` for [`Ring::mul_acc_vartime`], are held to
+//! the same standard as the operands of [`Ring::mul`].
 //! The bit masks of the portable base cases and the result mask of
 //! [`Ring::invert`] pass through [`core::hint::black_box`], which keeps the
 //! optimizer from seeing their values. That is best effort, so the compiled
@@ -269,55 +323,122 @@
 //! - **Instructions** (`ct/check-instructions.sh`): the library for
 //!   `thumbv7m-none-eabi`, `thumbv7em-none-eabi`, `riscv32i-unknown-none-elf`
 //!   and `riscv32imc-unknown-none-elf` contains no multiply or divide
-//!   instruction and calls no multiply, divide or shift helper. A planted
-//!   multiply and divide were caught on Cortex-M3 and RV32I.
+//!   instruction and calls no multiply, divide or shift helper. Passed on
+//!   2026-12-11 on this version. A planted multiply and divide were caught
+//!   on Cortex-M3 and RV32I on 2026-12-09, on the code of commit `fd2b223`
+//!   (before the 32-bit comb, the PCLMULQDQ and PMULL base case and
+//!   `mul_vartime`),
+//!   and not planted again since.
 //! - **Valgrind Memcheck** (`ct/check-memcheck.sh`), on
-//!   `x86_64-unknown-linux-gnu` and `i686-unknown-linux-gnu` (which runs
-//!   the 32-bit base case): with both
-//!   operands marked secret, no branch, conditional move or memory address
-//!   depends on them, for `r` = 1, 63, 64, 65, 127, 1000, 4096 and 17669
-//!   with dense, all-zero and sparse operands. A planted early exit on a zero word was reported on
-//!   both targets. The other operations, with every element input
-//!   secret, were checked at `r` = 83, 4096 and 12323 (`invert` at 83 and
-//!   12323); a planted branch in `square_n` was reported. The same holds on
-//!   x86-64 with the PCLMULQDQ base case, in its SSE and VEX encodings
-//!   (`+pclmulqdq` and `+avx2,+pclmulqdq`); a planted branch on an operand
-//!   word in that base case was reported. It holds as well for the default
-//!   x86-64 build, which selects the base case at run time: Valgrind's CPU
-//!   reports PCLMULQDQ, and a Callgrind run confirms that the kernel
-//!   executed; a planted branch in the kernel was reported. The portable
-//!   base case on x86-64 is checked with `--cfg qc_ring_backend="portable"`.
-//! - **BINSEC** (`ct/check-checkct.sh`, through cargo-checkct), on the
-//!   compiled code for `thumbv7m-none-eabi`, `riscv32i-unknown-none-elf`
-//!   and `x86_64-unknown-linux-gnu`: with every element input secret, no
-//!   branch, memory address, or multiply or divide operand depends on them,
-//!   for `mul`, `mul_acc`, `square`, `square_n` and `invert` at `r = 83` and
-//!   `mul` at `r = 17669`. On x86-64 three builds are checked: the default
-//!   build with CPUID reporting PCLMULQDQ, where the analysis of each
-//!   product must reach a carry-less multiply of the kernel, the same build
-//!   with CPUID reporting nothing (the portable fallback), and
-//!   `+pclmulqdq`. Planted branches in `square` and in the Karatsuba
-//!   recursion, and a planted multiply, were reported on both 32-bit
-//!   targets, and a planted branch in the PCLMULQDQ base case on x86-64, in
-//!   the default and `+pclmulqdq` builds.
+//!   `x86_64-unknown-linux-gnu` and `i686-unknown-linux-gnu` (which runs the
+//!   32-bit base case): with both operands marked secret, no branch,
+//!   conditional move or memory address depends on them, for `r` = 1, 63, 64,
+//!   65, 127, 1000, 4096 and 17669 with dense, all-zero and sparse operands. A
+//!   planted early exit on a zero word was reported on both targets. The other
+//!   operations, with every element input secret, were checked at `r` = 83,
+//!   4096 and 12323 (`invert` at 83 and 12323); a planted branch in `square_n`
+//!   was reported. The same holds on x86-64 with the PCLMULQDQ base case, in
+//!   its SSE and VEX encodings (`+pclmulqdq` and `+avx2,+pclmulqdq`); a planted
+//!   branch on an operand word in that base case was reported. It holds as well
+//!   for the default x86-64 build, which selects the base case at run time:
+//!   Valgrind's CPU reports PCLMULQDQ, and a Callgrind run confirms that the
+//!   kernel executed; a planted branch in the kernel was reported. The portable
+//!   base case on x86-64 is checked with `--cfg qc_ring_backend="portable"`. In
+//!   all these builds, [`Ring::mul_vartime`] is checked at the same eight `r`,
+//!   with `a` secret and dense, all-zero or sparse (at most 66 bits set), and
+//!   `public_b` public and dense random; and [`Ring::mul_acc_vartime`] at `r` =
+//!   83, 4096 and 12323, with `a` and `out` secret and dense random, and
+//!   `public_b` public and dense random. A control passes a secret `public_b`
+//!   to [`Ring::mul_vartime`] at `r = 1000`. Where the table base case runs
+//!   (the portable builds), the run must finish and every report must be a
+//!   memory address that depends on it, at the row loads of the table base
+//!   case. Where the carry-less multiply runs, [`Ring::mul_vartime`] is
+//!   [`Ring::mul`]: the control must not be reported. The harness then runs
+//!   under Callgrind, which records the functions each product ran: in the
+//!   portable builds every call of [`Ring::mul_vartime`] and
+//!   [`Ring::mul_acc_vartime`] must run the table base case and no other
+//!   operation may, and elsewhere nothing may run it. `ct/check-memcheck.sh`
+//!   checks all of this. On 2026-12-11, on this version, it passed on x86-64 in
+//!   the forced portable build, the default build and the `+pclmulqdq` and
+//!   `+avx2,+pclmulqdq` builds, and on `i686` (with 32-bit C libraries taken
+//!   from an Ubuntu 24.04 image); the control gave 63 reports on both portable
+//!   targets, all of that kind. It failed, as it must, with the products of
+//!   `mul_vartime` and `mul_acc_vartime` on 28 words or more sent to the masked
+//!   base case. A planted load at an address that depends on `a` in the table
+//!   base case was reported (x86-64, earlier the same day). The results above
+//!   for the operations other than `mul_vartime` and `mul_acc_vartime`, and the
+//!   planted faults in them, date from before `mul_vartime` was added; the runs
+//!   of 2026-12-11 repeat the clean checks, not the planted faults.
+//! - **BINSEC** (`ct/check-checkct.sh`, through cargo-checkct), on the compiled
+//!   code for `thumbv7m-none-eabi`, `riscv32i-unknown-none-elf` and
+//!   `x86_64-unknown-linux-gnu`: with every element input secret, no branch,
+//!   memory address, or multiply or divide operand depends on them, for `mul`,
+//!   `mul_acc`, `square`, `square_n` and `invert` at `r = 83` and `mul` at `r =
+//!   17669`. On x86-64 three builds are checked: the default build with CPUID
+//!   reporting PCLMULQDQ, where the analysis of each product must reach a
+//!   carry-less multiply of the kernel, the same build with CPUID reporting
+//!   nothing (the portable fallback), and `+pclmulqdq`. Planted branches in
+//!   `square` and in the Karatsuba recursion, and a planted multiply, were
+//!   reported on both 32-bit targets, and a planted branch in the PCLMULQDQ
+//!   base case on x86-64, in the default and `+pclmulqdq` builds. The script
+//!   also checks `mul_vartime` (at `r = 83` and 17669) and `mul_acc_vartime`
+//!   (at 83) with `public_b` public and unknown to the analysis, so that the
+//!   result holds for every value of it. A control that passes a secret
+//!   `public_b` must be reported only as memory accesses in the table base case
+//!   on both 32-bit targets and in the x86-64 fallback run, and not at all in
+//!   the x86-64 runs where the carry-less multiply runs; the control with a
+//!   secret exponent must be reported only as branches in `square_n` or the
+//!   power module. Each entry point that must be secure is also run with BINSEC
+//!   asked to reach the panic handler and a marker called as the entry point's
+//!   last step: the check fails unless only the marker is reached, so that no
+//!   entry point passes by failing early on a buffer length, and BINSEC must
+//!   exit with success. That run also has goals on the table base case: where
+//!   it runs, `mul_vartime`, `mul_vartime_hqc` and `mul_acc_vartime` must reach
+//!   it and no other secure entry point may, and in the x86-64 runs with the
+//!   carry-less multiply none may. The exponent control is run with the same
+//!   goals and must not reach the table either, but its run stops at its first
+//!   leak, so this covers only what it executes before that leak. The portable
+//!   `control_secret_b` reaches the table by design: it is the control that
+//!   must be reported there. On 2026-12-11, on this version, with BINSEC 0.11.3
+//!   and cargo-checkct at the revision CI pins, all of this passed in the three
+//!   runs on all three targets; the exponent control was reported in
+//!   `power::frobenius_odd` on the 32-bit targets and in `square_n` on x86-64.
+//!   It failed, as it must, with `mul_vartime` at `r = 17669` sent to the
+//!   masked base case. The planted faults listed above were run on an earlier
+//!   version of this code, before run-time selection, and not repeated.
 //! - **Intel's DOIT list** (`ct/check-doit.sh`): every instruction of the
 //!   x86-64 library built with `+pclmulqdq` is on the list, apart from
 //!   jumps, calls and returns, which the checks above cover. The same holds
 //!   for the default build, leaving out the feature detection (CPUID, on no
-//!   data) and the code that runs only on CPUs without PCLMULQDQ, whose
+//!   data) and the code that runs only on CPUs without PCLMULQDQ (the
+//!   portable and table base cases and the recursion over them); the
 //!   portable base case uses ANDPD, ORPD and XORPD, not on the list. Built
 //!   with AVX (`+avx2` or `-C target-cpu=native`), the compiler also moves
 //!   and zeroes data with VMOVUPS, VMOVAPS and VXORPS, which are not on the
-//!   list, though their SSE forms are.
+//!   list, though their SSE forms are. The default and `+pclmulqdq` checks
+//!   passed on 2026-12-11 on this version.
 //! - **Bare metal under QEMU** (`ct/check-qemu.sh`), on
-//!   `riscv32i-unknown-none-elf` and `thumbv7m-none-eabi`: the product is
-//!   checked on the target, and instructions per call are reported.
+//!   `riscv32i-unknown-none-elf` and `thumbv7m-none-eabi`: the products of
+//!   `mul` and `mul_vartime` are checked on the target, and instructions
+//!   per call are reported. At every length the measured `mul_vartime`
+//!   must take at most 2/3 of the instructions of the measured `mul`. This
+//!   compares the cost of the two calls, not which functions ran (BINSEC
+//!   shows the table is reached on these targets, and Callgrind on x86-64
+//!   and i686). Passed on 2026-12-11 on this version with QEMU 8.2.2, and
+//!   failed, as it must, with `mul_vartime` sent to the masked base case at
+//!   r = 57637 only, and at every length.
 //! - **Assembly, by hand,** on `thumbv7m-none-eabi`: masks are built
 //!   without branches, and the conditional branches seen test lengths, loop
-//!   counters or bounds. This was a pattern review of the compiler output,
-//!   not a proof. Another compiler version may differ. To repeat it, run
-//!   `cargo rustc --release --lib --target <target> -- --emit asm`.
-//! - **Timing, dudect-style** (`examples/ct_timing.rs`), 2026-12-10, on an
+//!   counters or bounds. This was a pattern review, on 2026-12-10, of the
+//!   compiler output for the code of commit `036729c`, before the
+//!   PCLMULQDQ and PMULL base case and `mul_vartime` were added, not a
+//!   proof. Adding `mul_vartime` changed the inlining, and so the compiled
+//!   code, of `mul`, which has not been reviewed again; another compiler
+//!   version may differ too. To repeat it, run
+//!   `cargo rustc --release --lib --target <target> -- --emit asm`. The
+//!   table base case of `mul_vartime` has not been reviewed this way.
+//! - **Timing, dudect-style** (`examples/ct_timing.rs`), 2026-12-10, on the
+//!   code before `mul_vartime` was added, on an
 //!   Intel Core Ultra 5 238V (x86-64), one core pinned, Rust 1.100.1, for
 //!   the portable and `+pclmulqdq` builds, each with and without a 4 MB
 //!   cache eviction before every call. Inputs are staged in batches, the
@@ -340,6 +461,17 @@
 //!     the same setup: no leak detected in 14 runs, largest |t| 2.46. Their
 //!     `leak` controls were flagged (|t| 4,429 to 70,043 over 8 runs) and
 //!     their `null` controls stayed at or below |t| 2.27.
+//!   - [`Ring::mul_vartime`] and [`Ring::mul_acc_vartime`], forced portable
+//!     build (the table base case), 2026-12-11, on this version before its
+//!     table wipe moved into `Drop`, at `r = 17669` with 60,000
+//!     samples, with and without the eviction, varying only the left
+//!     operand: the right one is the same public value in both classes.
+//!     Other jobs ran on other cores during some of the runs. The `leak`
+//!     controls were flagged (|t| 5,234 to 12,731 over 4 runs), the `null`
+//!     controls stayed at or below |t| 2.56, and all-zero, dense and sparse
+//!     inputs gave no leak for either operation in 12 runs, largest |t|
+//!     2.40. These runs say nothing about the right operand, whose timing is
+//!     not claimed to be constant.
 //!   - AArch64: the evidence is the `timing-aarch64` CI job, which runs
 //!     every operation and mode on a GitHub macOS runner (the PMULL base
 //!     case) with DIT off and on; it has not yet been rerun on this code.
@@ -456,6 +588,17 @@ mod power;
     ))
 ))]
 mod toom;
+// The base case of `mul_vartime` where the portable base case would run;
+// compiled where `toom` is.
+#[cfg(any(
+    test,
+    qc_ring_backend = "portable",
+    not(any(
+        all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+        all(target_arch = "aarch64", target_feature = "aes")
+    ))
+))]
+mod table;
 
 // The top level of the product, `product`: `clmul` where it is compiled, which falls
 // back to `toom` where it selects the base case at run time.
@@ -678,7 +821,8 @@ impl Ring {
         self.words
     }
 
-    /// Minimum scratch length, in words, for [`Ring::mul`].
+    /// Minimum scratch length, in words, for [`Ring::mul`] and the other
+    /// products.
     ///
     /// About `3.7 * words()` at the HQC and BIKE ring lengths, and at most
     /// `4.1 * words()`: `8/3 * words()` for the partial products of the top
@@ -724,7 +868,7 @@ impl Ring {
         b: &[u64],
         scratch: &mut [u64],
     ) -> Result<(), Error> {
-        self.product(out, a, b, scratch, false)
+        self.product::<BothSecret>(out, a, b, scratch, false)
     }
 
     /// Sets `out = out + a * b mod (x^r - 1)`: [`Ring::mul`], with the
@@ -745,7 +889,67 @@ impl Ring {
         b: &[u64],
         scratch: &mut [u64],
     ) -> Result<(), Error> {
-        self.product(out, a, b, scratch, true)
+        self.product::<BothSecret>(out, a, b, scratch, true)
+    }
+
+    /// Sets `out = a * public_b mod (x^r - 1)`, where `public_b` is public:
+    /// [`Ring::mul`], faster where the portable base case would run.
+    ///
+    /// **`public_b` must be public.** Memory addresses depend on its bits, so
+    /// a secret passed as `public_b` can leak through the cache. `a` may be
+    /// secret: as in [`Ring::mul`], no branch or memory address depends on
+    /// it. In HQC every product has a public operand: `h` and `s` of the
+    /// public key in encryption, and `u` of the ciphertext in decryption.
+    ///
+    /// Where the portable base case would run (see the crate
+    /// documentation), the base case reads a table of the 16 products of a
+    /// piece of `a` by the polynomials of degree below 4, four bits of
+    /// `public_b` at a time; this was about 5 times faster than
+    /// [`Ring::mul`] on x86-64 (see the crate documentation). Where the carry-less
+    /// multiply runs, this is [`Ring::mul`]. The choice depends only on the
+    /// build and the CPU, as for [`Ring::mul`].
+    ///
+    /// Buffers, scratch ([`Ring::scratch_words`]) and padding are as for
+    /// [`Ring::mul`], and so is the scratch prefix, zero again on `Ok`.
+    /// With the table, three stack arrays hold words derived from `a` and
+    /// are zeroed before returning: the table (1152 bytes on 64-bit
+    /// targets, 448 on 32-bit targets), the words of the current piece of
+    /// `a` (72 and 28 bytes) and its product with the piece of `public_b`
+    /// (128 and 48 bytes). With the carry-less multiply, wiping is as for
+    /// [`Ring::mul`]. Wiping `a`, `public_b` and `out` is up to the caller,
+    /// and copies the compiler keeps in registers or spills to the stack are
+    /// not covered: on Cortex-M3, for one, the base case spills a partial
+    /// sum of the product to its stack frame and leaves it there.
+    ///
+    /// # Errors
+    ///
+    /// As [`Ring::mul`].
+    pub fn mul_vartime(
+        &self,
+        out: &mut [u64],
+        a: &[u64],
+        public_b: &[u64],
+        scratch: &mut [u64],
+    ) -> Result<(), Error> {
+        self.product::<PublicB>(out, a, public_b, scratch, false)
+    }
+
+    /// Sets `out = out + a * public_b mod (x^r - 1)`, where `public_b` is
+    /// public: [`Ring::mul_vartime`], with the product added to `out` as in
+    /// [`Ring::mul_acc`]. `a` and `out` may be secret; **`public_b` must be
+    /// public.** Padding bits of `out` are cleared.
+    ///
+    /// # Errors
+    ///
+    /// As [`Ring::mul`].
+    pub fn mul_acc_vartime(
+        &self,
+        out: &mut [u64],
+        a: &[u64],
+        public_b: &[u64],
+        scratch: &mut [u64],
+    ) -> Result<(), Error> {
+        self.product::<PublicB>(out, a, public_b, scratch, true)
     }
 
     /// Sets `out = a^2 mod (x^r - 1)`.
@@ -986,9 +1190,10 @@ impl Ring {
         Ok(())
     }
 
-    /// [`Ring::mul`] and [`Ring::mul_acc`]: the product is added to `out`
-    /// when `accumulate` is set.
-    fn product(
+    /// [`Ring::mul`] and [`Ring::mul_acc`] over [`BothSecret`], and
+    /// [`Ring::mul_vartime`] and [`Ring::mul_acc_vartime`] over [`PublicB`]:
+    /// the product is added to `out` when `accumulate` is set.
+    fn product<O: Operands>(
         &self,
         out: &mut [u64],
         a: &[u64],
@@ -1015,7 +1220,7 @@ impl Ring {
         // The padding bits of `a` and `b` are masked as they are read, so
         // the result does not depend on them, without a data-dependent
         // check. Each piece of the product is reduced as it arrives.
-        product::mul_pieces(a, b, self.last_mask, scratch, |offset, piece| {
+        O::mul_pieces(a, b, self.last_mask, scratch, |offset, piece| {
             self.add_piece(out, offset, piece);
         });
         // A product of reduced elements has no padding bits; for `mul_acc`
@@ -1106,6 +1311,55 @@ impl Ring {
     }
 }
 
+/// Which operands of a product may be secret, and so which top level of the
+/// product runs it.
+trait Operands {
+    /// Passes the product `a * b` to `add` in pieces, as
+    /// `product::mul_pieces` does.
+    fn mul_pieces(
+        a: &[u64],
+        b: &[u64],
+        last: u64,
+        scratch: &mut [u64],
+        add: impl FnMut(usize, &[u64]),
+    );
+}
+
+/// Both operands may be secret: the products of [`Ring::mul`] and
+/// [`Ring::mul_acc`], constant time in both.
+struct BothSecret;
+
+impl Operands for BothSecret {
+    #[inline(always)]
+    fn mul_pieces(
+        a: &[u64],
+        b: &[u64],
+        last: u64,
+        scratch: &mut [u64],
+        add: impl FnMut(usize, &[u64]),
+    ) {
+        product::mul_pieces(a, b, last, scratch, add);
+    }
+}
+
+/// `b` is public and `a` may be secret: the products of
+/// [`Ring::mul_vartime`] and [`Ring::mul_acc_vartime`], whose memory
+/// addresses may depend on `b`.
+struct PublicB;
+
+impl Operands for PublicB {
+    #[inline(always)]
+    fn mul_pieces(
+        a: &[u64],
+        b: &[u64],
+        last: u64,
+        scratch: &mut [u64],
+        add: impl FnMut(usize, &[u64]),
+    ) {
+        product::mul_pieces_vartime(a, b, last, scratch, add);
+    }
+}
+
 fn check_exact(buffer: Buffer, actual: usize, expected: usize) -> Result<(), Error> {
     if actual == expected {
         Ok(())
@@ -1118,10 +1372,15 @@ fn check_exact(buffer: Buffer, actual: usize, expected: usize) -> Result<(), Err
     }
 }
 
+/// One of the products of [`Ring`], `mul` for one, for tests that run
+/// each.
+#[cfg(test)]
+type ProductFn = fn(&Ring, &mut [u64], &[u64], &[u64], &mut [u64]) -> Result<(), Error>;
+
 #[cfg(test)]
 mod tests {
     extern crate std;
-    use super::{Error, Ring, WORD_BITS, product};
+    use super::{Error, ProductFn, Ring, WORD_BITS, product};
 
     /// The base case this build selects on this CPU is the one CI expects,
     /// when it says so in `QC_RING_EXPECT_BASE_CASE`: `static` (selected at
@@ -1136,6 +1395,32 @@ mod tests {
             expected.as_deref().ok().is_none_or(|e| e == selected),
             "selected {selected}, expected {expected:?}"
         );
+    }
+
+    /// `mul_vartime` and `mul_acc_vartime` run the table base case exactly
+    /// where the selected base case is the portable one, and `mul` and
+    /// `mul_acc` never run it, so the CI runs that name the base case also
+    /// pin down the path of the products with a public operand.
+    #[test]
+    fn table_runs_exactly_on_the_portable_path() {
+        use crate::table::tests::TABLE_CALLS;
+        let ring = Ring::new(1000).unwrap();
+        let a = std::vec![0x9e37_79b9_7f4a_7c15; ring.words()];
+        let mut out = std::vec![0; ring.words()];
+        let mut scratch = std::vec![0; ring.scratch_words()];
+        let mut runs_table = |f: ProductFn| {
+            let before = TABLE_CALLS.get();
+            f(&ring, &mut out, &a, &a, &mut scratch).unwrap();
+            TABLE_CALLS.get() > before
+        };
+        let portable = matches!(
+            product::selected_base_case(),
+            "portable" | "dispatch-portable"
+        );
+        assert_eq!(runs_table(Ring::mul_vartime), portable);
+        assert_eq!(runs_table(Ring::mul_acc_vartime), portable);
+        assert!(!runs_table(Ring::mul));
+        assert!(!runs_table(Ring::mul_acc));
     }
 
     /// Whether elements of `words` words are allowed, by the rule
