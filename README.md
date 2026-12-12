@@ -79,10 +79,15 @@ at your option.
 
 ## Contribution
 
+See [CONTRIBUTING.md] for how to report problems and what a pull request
+needs.
+
 Unless you explicitly state otherwise, any contribution intentionally
 submitted for inclusion in the work by you, as defined in the Apache-2.0
 license, shall be dual licensed as above, without any additional terms or
 conditions.
+
+[CONTRIBUTING.md]: https://github.com/QSPARC-Labs/qc-ring/blob/main/CONTRIBUTING.md
 
 [//]: # (badges)
 
