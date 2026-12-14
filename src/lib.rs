@@ -911,6 +911,30 @@ impl Ring {
     /// padding and wiping are as for [`Ring::mul`]; padding bits of `out`
     /// are cleared.
     ///
+    /// # Example
+    ///
+    /// For a dot product, start with zero and reuse one scratch buffer
+    /// across all terms. No temporary polynomial is needed.
+    ///
+    /// ```
+    /// use qc_ring::Ring;
+    ///
+    /// const RING: Ring = match Ring::new(65) {
+    ///     Ok(ring) => ring,
+    ///     Err(_) => panic!("r = 65 is valid"),
+    /// };
+    /// let mut scratch = [0u64; RING.scratch_words()];
+    /// let mut out = [0u64; RING.words()];
+    /// let a = [[0, 1], [2, 0]]; // x^64, x
+    /// let b = [[2, 0], [4, 0]]; // x, x^2
+    /// for (left, right) in a.iter().zip(&b) {
+    ///     RING.mul_acc(&mut out, left, right, &mut scratch)?;
+    /// }
+    /// // x^65 + x^3 reduces to 1 + x^3.
+    /// assert_eq!(out, [9, 0]);
+    /// # Ok::<(), qc_ring::Error>(())
+    /// ```
+    ///
     /// # Errors
     ///
     /// As [`Ring::mul`].

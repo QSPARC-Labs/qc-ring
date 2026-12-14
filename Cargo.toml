@@ -7,8 +7,14 @@ description = "Constant-time, allocation-free arithmetic in GF(2)[x]/(x^r - 1) f
 license = "Apache-2.0 OR MIT"
 repository = "https://github.com/QSPARC-Labs/qc-ring"
 readme = "README.md"
-# Ship only what users need; the checks in ct/ and CI stay in the repository.
-include = ["/src", "/tests", "/examples", "/README.md", "/CHANGELOG.md", "/SECURITY.md", "/LICENSE-APACHE", "/LICENSE-MIT", "/clippy.toml"]
+# Cargo users get the BIKE known-answer tests and self-contained tests.
+# The full SageMath corpus and its harness stay in the repository and CI.
+include = [
+    "/src", "/tests", "/examples",
+    "!/tests/sage.rs", "!/tests/vectors/sage.txt", "!/tests/vectors/sage_power.txt",
+    "/README.md", "/CHANGELOG.md", "/SECURITY.md",
+    "/LICENSE-APACHE", "/LICENSE-MIT", "/clippy.toml",
+]
 categories = ["cryptography", "no-std", "mathematics"]
 keywords = ["gf2", "quasi-cyclic", "hqc", "bike", "constant-time"]
 

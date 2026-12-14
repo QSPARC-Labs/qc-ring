@@ -34,6 +34,16 @@ jobs:
       - run: cargo test --locked --all-targets
       - run: cargo test --locked --release --all-targets
       - run: cargo test --locked --doc
+      - name: Test the packaged crate
+        run: |
+          cargo package --locked --list > "$RUNNER_TEMP/package-files.txt"
+          for f in tests/bike.rs tests/vectors/bike.txt; do
+            grep -Fqx -- "$f" "$RUNNER_TEMP/package-files.txt" || { echo "package lacks $f"; exit 1; }
+          done
+          if grep -i sage "$RUNNER_TEMP/package-files.txt"; then echo "package has SageMath files"; exit 1; fi
+          cargo package --locked
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[0].version')
+          cargo test --locked --release --manifest-path "target/package/qc-ring-$version/Cargo.toml"
       - run: cargo doc --locked --no-deps
         env:
           RUSTDOCFLAGS: -Dwarnings

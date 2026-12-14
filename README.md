@@ -31,7 +31,9 @@ behind quasi-cyclic code-based cryptography such as HQC and BIKE.
   `x^(r-1)` are ignored on input and cleared on output.
 - Checked against a naive reference for every `r` up to 300, against
   SageMath (products at 24 ring lengths including those of HQC, squares and
-  inverses), and against the BIKE known-answer keys.
+  inverses), and against the BIKE known-answer keys. The crates.io package
+  includes the BIKE vectors; the SageMath vectors and their test stay in
+  the repository (`cargo test --test sage` in a clone).
 
 ```rust
 use qc_ring::Ring;
