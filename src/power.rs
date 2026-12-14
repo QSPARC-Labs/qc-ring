@@ -53,8 +53,8 @@ const fn pow_mod(base: usize, k: usize, r: usize) -> usize {
     result
 }
 
-/// `2^k mod r` for `r >= 2`. [`crate::Ring::square_n`] calls it only for
-/// even `r`; odd `r`, `r = 1` included, goes to [`frobenius_odd`].
+/// `2^k mod r` for `r >= 2`. Outside tests only [`frobenius_even`] calls
+/// it; odd `r`, `r = 1` included, goes to [`frobenius_odd`].
 pub(crate) const fn pow2_mod(k: usize, r: usize) -> usize {
     debug_assert!(r >= 2);
     if r == 2 {
@@ -145,6 +145,34 @@ pub(crate) fn frobenius_odd(out: &mut [u64], a: &[u64], r: usize, n: usize) {
             word |= u64::from(*run) << (RUN * g);
         }
         *o = word;
+    }
+}
+
+/// Writes `a^(2^n)` into `out` for even `r`, with its padding bits clear.
+///
+/// Coefficient `i` of `a` moves to position `i 2^n mod r`. For even `r` and
+/// `n >= 1` this map is not a permutation: `i` and `i + r / 2` land on the
+/// same position, so [`frobenius_odd`]'s gather does not apply. Instead
+/// `out` is cleared and each of the `r` coefficients is added at its
+/// position. Positions stay below `r`, so the padding bits of the last word
+/// stay clear and the caller need not mask them.
+///
+/// The loop runs `r` times whatever `a` holds. Every word index and shift
+/// depends only on `r`, `n` and the loop counter, and each bit of `a` is
+/// moved by shifts and XOR, never branched on. `2^n mod r` depends only on
+/// `r` and `n`.
+pub(crate) fn frobenius_even(out: &mut [u64], a: &[u64], r: usize, n: usize) {
+    debug_assert!(r & 1 == 0 && a.len() == out.len() && r <= 64 * out.len());
+    let step = pow2_mod(n, r);
+    out.fill(0);
+    let mut target = 0;
+    for i in 0..r {
+        let bit = (a[i >> 6] >> (i & 63)) & 1;
+        // When r is even, two coefficients can land on the same position;
+        // XOR adds them, as the Frobenius map requires.
+        out[target >> 6] ^= bit << (target & 63);
+        // target + step mod r, without overflow.
+        target = add_mod(target, step, r);
     }
 }
 
