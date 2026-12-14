@@ -206,7 +206,7 @@
 //! Build with `--cfg qc_ring_backend="portable"` (for example
 //! `RUSTFLAGS='--cfg qc_ring_backend="portable"'`) to use the portable base
 //! case on every CPU, without the run-time check and without any `unsafe`
-//! code in the crate.
+//! code in the library.
 //!
 //! The base case splits the operands into lanes of two words and multiplies
 //! each pair of lanes with three carry-less multiplies (one Karatsuba step).
@@ -529,10 +529,13 @@
 //! Prototype. No independent review. Not for production use.
 
 #![no_std]
-// Unsafe code is forbidden in every build without the `clmul` module (the
-// condition below is that of `mod clmul`). Where it is compiled, unsafe
-// code is denied, and that module alone allows it: `forbid` could not be
-// relaxed there.
+// Unsafe code is denied in every build, and forbidden in every build
+// without the carry-less multiply backend, so that nothing there can allow
+// it. Where the backend is compiled, each function of `clmul` with unsafe
+// code allows it for itself: `forbid` could not be relaxed there. The
+// condition is that of `cfg_clmul!` below, which a crate attribute cannot
+// use.
+#![deny(unsafe_code)]
 #![cfg_attr(
     not(all(
         not(qc_ring_backend = "portable"),
@@ -558,62 +561,63 @@
     )),
     forbid(unsafe_code)
 )]
-#![cfg_attr(
-    all(
-        not(qc_ring_backend = "portable"),
-        any(
-            all(
-                target_arch = "x86_64",
+
+/// Compiles the items of its `if` block in builds with the carry-less
+/// multiply backend, `clmul`, and those of its `else` block in the others.
+///
+/// The backend is compiled in two cases: where the build enables the
+/// instruction (on any x86-64 or AArch64 target; Rust's Apple AArch64
+/// targets enable it), or else where `cpufeatures` can detect it at run
+/// time: x86-64 with an operating system, and 64-bit AArch64 Linux and
+/// Android (not ILP32, which `cpufeatures` does not support).
+/// `--cfg qc_ring_backend="portable"` leaves it out. The unsafe-code lint
+/// above repeats this condition, and the `cpufeatures` dependency in
+/// Cargo.toml repeats its run-time platform part.
+macro_rules! cfg_clmul {
+    (if { $($clmul:item)* } else { $($portable:item)* }) => {
+        cfg_clmul! {
+            @cfg(all(
+                not(qc_ring_backend = "portable"),
                 any(
-                    target_feature = "pclmulqdq",
-                    not(any(target_os = "none", target_os = "uefi", target_env = "sgx"))
-                )
-            ),
-            all(
-                target_arch = "aarch64",
-                any(
-                    target_feature = "aes",
                     all(
-                        target_pointer_width = "64",
-                        any(target_os = "linux", target_os = "android")
+                        target_arch = "x86_64",
+                        any(
+                            target_feature = "pclmulqdq",
+                            not(any(target_os = "none", target_os = "uefi", target_env = "sgx"))
+                        )
+                    ),
+                    all(
+                        target_arch = "aarch64",
+                        any(
+                            target_feature = "aes",
+                            all(
+                                target_pointer_width = "64",
+                                any(target_os = "linux", target_os = "android")
+                            )
+                        )
                     )
                 )
-            )
-        )
-    ),
-    deny(unsafe_code)
-)]
+            ))
+            { $($clmul)* } else { $($portable)* }
+        }
+    };
+    (@cfg($cond:meta) { $($clmul:item)* } else { $($portable:item)* }) => {
+        $( #[cfg($cond)] $clmul )*
+        $( #[cfg(not($cond))] $portable )*
+    };
+}
 
-// The carry-less multiply base case, compiled where the build enables the
-// instruction and where `cpufeatures` can detect it at run time: x86-64
-// with an operating system, and 64-bit AArch64 Linux and Android (not
-// ILP32, which `cpufeatures` does not support). Rust's Apple AArch64
-// targets enable the instruction. `--cfg qc_ring_backend="portable"` leaves
-// it out. Cargo.toml repeats the run-time part of this condition for the
-// `cpufeatures` dependency.
-#[cfg(all(
-    not(qc_ring_backend = "portable"),
-    any(
-        all(
-            target_arch = "x86_64",
-            any(
-                target_feature = "pclmulqdq",
-                not(any(target_os = "none", target_os = "uefi", target_env = "sgx"))
-            )
-        ),
-        all(
-            target_arch = "aarch64",
-            any(
-                target_feature = "aes",
-                all(
-                    target_pointer_width = "64",
-                    any(target_os = "linux", target_os = "android")
-                )
-            )
-        )
-    )
-))]
-mod clmul;
+// The top level of the product, `product`: the carry-less multiply base
+// case where it is compiled, which falls back to `toom` where it selects the
+// base case at run time, and `toom` elsewhere.
+cfg_clmul! {
+    if {
+        mod clmul;
+        use clmul as product;
+    } else {
+        use toom as product;
+    }
+}
 mod karatsuba;
 mod power;
 // Not used by the product where the carry-less multiply is selected at
@@ -638,55 +642,6 @@ mod toom;
     ))
 ))]
 mod table;
-
-// The top level of the product, `product`: `clmul` where it is compiled, which falls
-// back to `toom` where it selects the base case at run time.
-#[cfg(all(
-    not(qc_ring_backend = "portable"),
-    any(
-        all(
-            target_arch = "x86_64",
-            any(
-                target_feature = "pclmulqdq",
-                not(any(target_os = "none", target_os = "uefi", target_env = "sgx"))
-            )
-        ),
-        all(
-            target_arch = "aarch64",
-            any(
-                target_feature = "aes",
-                all(
-                    target_pointer_width = "64",
-                    any(target_os = "linux", target_os = "android")
-                )
-            )
-        )
-    )
-))]
-use clmul as product;
-#[cfg(not(all(
-    not(qc_ring_backend = "portable"),
-    any(
-        all(
-            target_arch = "x86_64",
-            any(
-                target_feature = "pclmulqdq",
-                not(any(target_os = "none", target_os = "uefi", target_env = "sgx"))
-            )
-        ),
-        all(
-            target_arch = "aarch64",
-            any(
-                target_feature = "aes",
-                all(
-                    target_pointer_width = "64",
-                    any(target_os = "linux", target_os = "android")
-                )
-            )
-        )
-    )
-)))]
-use toom as product;
 
 use core::hint;
 use zeroize::Zeroize;

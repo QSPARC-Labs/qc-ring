@@ -17,6 +17,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   SageMath test harness and its two vector files. The full test suite
   still runs from the repository, as CONTRIBUTING.md says. CI checks the
   archive's file list and runs the tests of the packaged crate.
+- `unsafe` code is allowed function by function in the carry-less
+  multiply base case, not in its whole module; the rest of the library
+  still denies it, and builds without that base case still forbid it. The
+  crate docs now say that `--cfg qc_ring_backend="portable"` leaves no
+  `unsafe` code in the library, rather than in the crate: the AArch64
+  timing example has one `unsafe` block.
 
 ## 0.1.2 (2026-12-12)
 ### Added

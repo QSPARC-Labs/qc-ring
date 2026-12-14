@@ -16,7 +16,8 @@
 //! the kernel when the feature is not enabled for the whole build. Each
 //! block calls intrinsics on values only, never on pointers, so the one
 //! thing it relies on is that the CPU has the instruction, and its `SAFETY`
-//! comment says why.
+//! comment says why. The crate denies unsafe code; each function here that
+//! has some allows it for itself, with `#[expect(unsafe_code)]`.
 //!
 //! The operands are split into lanes of two words. Each pair of lanes is
 //! multiplied by one Karatsuba step on words, three carry-less multiplies,
@@ -28,11 +29,6 @@
 //! more faster than 16 words at some lengths; 20 has the least code. A
 //! 256-bit VPCLMULQDQ variant was no faster on the CPU measured, and
 //! Valgrind cannot run it, so it is left out.
-
-#![allow(
-    unsafe_code,
-    reason = "the intrinsics are unsafe; this module is the crate's only unsafe code"
-)]
 
 use crate::karatsuba::{self, BaseCase};
 #[cfg(not(any(
@@ -124,6 +120,7 @@ impl BaseCase for Clmul {
     const WORDS: usize = BASE_WORDS;
 
     #[inline(always)]
+    #[expect(unsafe_code, reason = "calls the kernel, which needs the instruction")]
     fn mul(self, out: &mut [u64], a: &[u64], b: &[u64], last: u64) {
         // SAFETY: `self` exists, so the CPU has the instruction (see
         // `Clmul`), which is the only precondition of `mul`.
@@ -269,6 +266,7 @@ pub(crate) fn mul_pieces_vartime(
 /// and `FEAT_PMULL` on AArch64. Call it through [`Clmul`].
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "pclmulqdq"))]
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "aes"))]
+#[expect(unsafe_code, reason = "needs the instruction; calls `mul_lanes`")]
 unsafe fn mul(out: &mut [u64], a: &[u64], b: &[u64], last: u64) {
     #[cfg(test)]
     tests::KERNEL_CALLS.set(tests::KERNEL_CALLS.get() + 1);
@@ -309,6 +307,7 @@ unsafe fn mul(out: &mut [u64], a: &[u64], b: &[u64], last: u64) {
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "pclmulqdq"))]
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "aes"))]
 #[inline]
+#[expect(unsafe_code, reason = "needs the instruction; calls the lane products")]
 unsafe fn mul_lanes<const L: usize>(out: &mut [u64], a: &[u64], b: &[u64], last: u64) {
     let n = a.len();
     debug_assert!(n.div_ceil(2) == L && b.len() == n && out.len() == 2 * n);
@@ -397,6 +396,7 @@ impl Lane {
         clippy::cast_possible_wrap,
         reason = "the casts reinterpret the bits of each word"
     )]
+    #[expect(unsafe_code, reason = "calls an SSE2 intrinsic")]
     fn new(w0: u64, w1: u64) -> Self {
         // SAFETY: needs only SSE2, which every x86-64 CPU has.
         Self(unsafe { _mm_set_epi64x(w1 as i64, w0 as i64) })
@@ -408,6 +408,7 @@ impl Lane {
         clippy::cast_sign_loss,
         reason = "the casts reinterpret the bits of each word"
     )]
+    #[expect(unsafe_code, reason = "calls SSE2 intrinsics")]
     fn words(self) -> (u64, u64) {
         // SAFETY: needs only SSE2, which every x86-64 CPU has.
         unsafe {
@@ -419,6 +420,7 @@ impl Lane {
     }
 
     #[inline(always)]
+    #[expect(unsafe_code, reason = "calls an SSE2 intrinsic")]
     fn xor(self, other: Self) -> Self {
         // SAFETY: needs only SSE2, which every x86-64 CPU has.
         Self(unsafe { _mm_xor_si128(self.0, other.0) })
@@ -426,6 +428,7 @@ impl Lane {
 
     /// `(w0 + w1) + x^64 (w0 + w1)`, for the Karatsuba middle product.
     #[inline(always)]
+    #[expect(unsafe_code, reason = "calls SSE2 intrinsics")]
     fn fold(self) -> Self {
         // SAFETY: needs only SSE2, which every x86-64 CPU has.
         Self(unsafe { _mm_xor_si128(self.0, _mm_shuffle_epi32::<0x4e>(self.0)) })
@@ -433,6 +436,7 @@ impl Lane {
 
     /// The low word times `x^64`; the high word is shifted out.
     #[inline(always)]
+    #[expect(unsafe_code, reason = "calls an SSE2 intrinsic")]
     fn shift_up(self) -> Self {
         // SAFETY: needs only SSE2, which every x86-64 CPU has.
         Self(unsafe { _mm_slli_si128::<8>(self.0) })
@@ -440,6 +444,7 @@ impl Lane {
 
     /// The high word moved to the low word, divided by `x^64`.
     #[inline(always)]
+    #[expect(unsafe_code, reason = "calls an SSE2 intrinsic")]
     fn shift_down(self) -> Self {
         // SAFETY: needs only SSE2, which every x86-64 CPU has.
         Self(unsafe { _mm_srli_si128::<8>(self.0) })
@@ -451,6 +456,7 @@ impl Lane {
     ///
     /// The CPU must have PCLMULQDQ.
     #[inline(always)]
+    #[expect(unsafe_code, reason = "needs PCLMULQDQ; calls its intrinsic")]
     unsafe fn mul_low(self, other: Self) -> Self {
         // SAFETY: the caller guarantees PCLMULQDQ, the intrinsic's only
         // precondition.
@@ -463,6 +469,7 @@ impl Lane {
     ///
     /// The CPU must have PCLMULQDQ.
     #[inline(always)]
+    #[expect(unsafe_code, reason = "needs PCLMULQDQ; calls its intrinsic")]
     unsafe fn mul_high(self, other: Self) -> Self {
         // SAFETY: as in `mul_low`.
         Self(unsafe { _mm_clmulepi64_si128::<0x11>(self.0, other.0) })
@@ -533,6 +540,7 @@ impl Lane {
     ///
     /// As for [`pmull`].
     #[inline(always)]
+    #[expect(unsafe_code, reason = "needs PMULL; calls `pmull`")]
     unsafe fn mul_low(self, other: Self) -> Self {
         // SAFETY: the caller's guarantee is that of `pmull`.
         Self(unsafe { pmull(self.0 as u64, other.0 as u64) })
@@ -544,6 +552,7 @@ impl Lane {
     ///
     /// As for [`pmull`].
     #[inline(always)]
+    #[expect(unsafe_code, reason = "needs PMULL; calls `pmull`")]
     unsafe fn mul_high(self, other: Self) -> Self {
         // SAFETY: the caller's guarantee is that of `pmull`.
         Self(unsafe { pmull((self.0 >> 64) as u64, (other.0 >> 64) as u64) })
@@ -558,6 +567,7 @@ impl Lane {
 /// which implies `neon`).
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
+#[expect(unsafe_code, reason = "needs PMULL; calls its intrinsic")]
 unsafe fn pmull(a: u64, b: u64) -> u128 {
     // SAFETY: the caller guarantees the features `vmull_p64` requires, its
     // only precondition: it takes no pointer.
