@@ -609,7 +609,8 @@ macro_rules! cfg_clmul {
 
 // The top level of the product, `product`: the carry-less multiply base
 // case where it is compiled, which falls back to `toom` where it selects the
-// base case at run time, and `toom` elsewhere.
+// base case at run time, and `toom` elsewhere. `cargo fmt` does not see a
+// module declared inside a macro, so CI checks `src/clmul.rs` with rustfmt.
 cfg_clmul! {
     if {
         mod clmul;

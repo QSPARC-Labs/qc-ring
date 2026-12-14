@@ -14,6 +14,7 @@ Pull requests go against `main` and must pass CI. Before opening one, run:
 
 ```sh
 cargo fmt --all -- --check
+rustfmt --edition 2024 --check src/clmul.rs
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
