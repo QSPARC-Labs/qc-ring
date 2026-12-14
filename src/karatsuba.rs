@@ -1,4 +1,4 @@
-//! Full products in GF(2)[x] by recursive Karatsuba over 64-bit words.
+//! Full products in `GF(2)[x]` by recursive Karatsuba over 64-bit words.
 //!
 //! Every loop bound and split point depends only on operand lengths, which
 //! are public, so the sequence of operations is the same for all operand

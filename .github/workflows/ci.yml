@@ -47,6 +47,9 @@ jobs:
       - run: cargo doc --locked --no-deps
         env:
           RUSTDOCFLAGS: -Dwarnings
+      - run: cargo doc --locked --no-deps --document-private-items
+        env:
+          RUSTDOCFLAGS: -Dwarnings
 
   # The carry-less multiply base case selected at compile time: PCLMULQDQ
   # on x86-64, and PMULL on Apple silicon, where the aes target feature is

@@ -20,7 +20,7 @@ behind quasi-cyclic code-based cryptography such as HQC and BIKE.
 - `no_std`, no allocation. Uses the CPU's carry-less multiply (PCLMULQDQ
   on x86-64, PMULL on AArch64) when the build enables it or run-time
   detection finds it on supported targets, otherwise a portable base
-  case. No `unsafe` outside the hardware base case.
+  case. In the library, only the hardware base case uses `unsafe`.
 - Tested against a naive reference, SageMath and the BIKE known-answer
   keys.
 
