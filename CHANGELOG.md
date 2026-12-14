@@ -15,7 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - The Cargo archive includes the BIKE known-answer tests and omits the
   SageMath test harness and its two vector files. The full test suite
-  still runs from the repository, as the README now says. CI checks the
+  still runs from the repository, as CONTRIBUTING.md says. CI checks the
   archive's file list and runs the tests of the packaged crate.
 
 ## 0.1.2 (2026-12-12)
