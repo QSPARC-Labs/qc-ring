@@ -131,6 +131,21 @@ jobs:
           tool: cargo-deny@0.22.3
       - run: cargo deny --locked check
 
+  # Public API changes against a crates.io release: by default the latest
+  # stable, non-yanked version at or below the one in Cargo.toml. A change
+  # that breaks semver fails unless that version bump allows it.
+  semver:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-semver-checks@0.52.0
+      - run: cargo semver-checks check-release
+
   # 32-bit usize and multi-word u128 shifts.
   i686:
     runs-on: ubuntu-24.04

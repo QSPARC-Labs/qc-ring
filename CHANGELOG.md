@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   buffer for every call.
 - A table in the crate documentation for choosing between
   `mul`, `mul_acc`, `mul_vartime` and `mul_acc_vartime`.
+- A CI job that runs `cargo-semver-checks` on every change, against the
+  latest release on crates.io at or below the version in Cargo.toml.
 
 ### Changed
 - The Cargo archive includes the BIKE known-answer tests and omits the
