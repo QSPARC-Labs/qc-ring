@@ -441,6 +441,7 @@ mod tests {
         third,
     };
     use crate::karatsuba::{self, Portable};
+    use crate::test_rng::next;
     use alloc::{vec, vec::Vec};
 
     /// Every test build has the name, including those whose product is not
@@ -448,16 +449,6 @@ mod tests {
     #[test]
     fn names_the_portable_base_case() {
         assert_eq!(super::selected_base_case(), "portable");
-    }
-
-    fn next(state: &mut u64) -> u64 {
-        // xorshift64*, deterministic test data only.
-        let mut x = *state;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        *state = x;
-        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
     }
 
     /// `a * b` bit by bit with ordinary branches, for testing only: for

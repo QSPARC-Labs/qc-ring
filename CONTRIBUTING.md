@@ -28,6 +28,16 @@ A pull request should:
 - build with Rust 1.85 and without `std`;
 - add an entry to [CHANGELOG.md](CHANGELOG.md) for any user-visible change.
 
+## Code style
+
+Write code a cryptographer can check against the mathematics. Keep public
+methods short, and keep related algorithms together in one module. State
+the mathematical and security assumptions in comments next to the code
+that relies on them. Prefer straightforward control flow. Use descriptive
+names, except where the notation of the literature (`a`, `b`, `r`, `n`,
+`k`) matches the equations. Justify added complexity, such as an
+optimization, with a measurement.
+
 ## License
 
 Unless you explicitly state otherwise, any contribution intentionally

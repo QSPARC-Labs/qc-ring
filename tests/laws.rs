@@ -11,17 +11,10 @@
     reason = "test code indexes bits of public test data"
 )]
 
-use qc_ring::Ring;
+mod common;
 
-/// xorshift64*, deterministic test data only.
-fn next(state: &mut u64) -> u64 {
-    let mut x = *state;
-    x ^= x >> 12;
-    x ^= x << 25;
-    x ^= x >> 27;
-    *state = x;
-    x.wrapping_mul(0x2545_f491_4f6c_dd1d)
-}
+use common::next;
+use qc_ring::Ring;
 
 fn below(n: usize, state: &mut u64) -> usize {
     usize::try_from(next(state) % u64::try_from(n).unwrap()).unwrap()

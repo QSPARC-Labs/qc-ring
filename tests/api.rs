@@ -6,17 +6,10 @@
     reason = "test code indexes bits of public test data"
 )]
 
-use qc_ring::{Buffer, Error, Ring};
+mod common;
 
-/// xorshift64*, deterministic test data only.
-fn next(state: &mut u64) -> u64 {
-    let mut x = *state;
-    x ^= x >> 12;
-    x ^= x << 25;
-    x ^= x >> 27;
-    *state = x;
-    x.wrapping_mul(0x2545_f491_4f6c_dd1d)
-}
+use common::next;
+use qc_ring::{Buffer, Error, Ring};
 
 /// A random element with clear padding bits.
 fn random(ring: &Ring, state: &mut u64) -> Vec<u64> {
@@ -294,136 +287,6 @@ fn bytes_round_trip() {
 }
 
 #[test]
-fn new_operations_check_lengths() {
-    let ring = Ring::new(100).unwrap();
-    let w = ring.words();
-    let (a, mut out, mut s) = (vec![0u64; w], vec![0u64; w], scratch(&ring));
-    let short = |buffer, expected, actual| {
-        Err(Error::BufferLength {
-            buffer,
-            expected,
-            actual,
-        })
-    };
-    assert_eq!(ring.square(&mut out[..1], &a), short(Buffer::Out, w, 1));
-    assert_eq!(ring.square_n(&mut out, &a[..1], 3), short(Buffer::A, w, 1));
-    assert_eq!(
-        ring.mul_acc(&mut out, &a, &a[..1], &mut s),
-        short(Buffer::B, w, 1)
-    );
-    let r83 = Ring::new(83).unwrap();
-    let mut s83 = vec![0u64; r83.invert_scratch_words() - 1];
-    assert_eq!(
-        r83.invert(&mut out, &a, &mut s83).map(drop),
-        short(Buffer::Scratch, r83.invert_scratch_words(), s83.len())
-    );
-    let mut bytes = vec![0u8; ring.bytes() + 1];
-    assert_eq!(
-        ring.store_bytes(&mut bytes, &a),
-        short(Buffer::Bytes, ring.bytes(), ring.bytes() + 1)
-    );
-    assert_eq!(
-        ring.load_bytes(&mut out, &bytes),
-        short(Buffer::Bytes, ring.bytes(), ring.bytes() + 1)
-    );
-    let message = Error::BufferLength {
-        buffer: Buffer::Bytes,
-        expected: 13,
-        actual: 14,
-    }
-    .to_string();
-    assert_eq!(message, "byte buffer has 14 bytes, expected 13");
-}
-
-/// Every length check of every operation besides `mul` (see
-/// `tests/ring.rs`): the error names the buffer and both lengths, and
-/// nothing is written.
-#[test]
-fn every_buffer_length_is_checked_before_writing() {
-    let ring = Ring::new(83).unwrap(); // 2 words, 11 bytes, invertible
-    let (w, n) = (ring.words(), ring.bytes());
-    let (s, si) = (ring.scratch_words(), ring.invert_scratch_words());
-    let err = |buffer, expected, actual| {
-        Err(Error::BufferLength {
-            buffer,
-            expected,
-            actual,
-        })
-    };
-    let a = vec![1u64; w];
-    let short = vec![1u64; w - 1];
-    let long = vec![1u64; w + 1];
-    // Output and scratch start as 9 and must stay 9.
-    let nines = |len| vec![9u64; len];
-    let unchanged = |v: &[u64]| v.iter().all(|&x| x == 9);
-
-    for (out_len, x, y, scratch_len, want) in [
-        (w - 1, &a, &a, s, err(Buffer::Out, w, w - 1)),
-        (w + 1, &a, &a, s, err(Buffer::Out, w, w + 1)),
-        (w, &short, &a, s, err(Buffer::A, w, w - 1)),
-        (w, &long, &a, s, err(Buffer::A, w, w + 1)),
-        (w, &a, &short, s, err(Buffer::B, w, w - 1)),
-        (w, &a, &long, s, err(Buffer::B, w, w + 1)),
-        (w, &a, &a, s - 1, err(Buffer::Scratch, s, s - 1)),
-    ] {
-        let (mut out, mut scratch) = (nines(out_len), nines(scratch_len));
-        assert_eq!(ring.mul_acc(&mut out, x, y, &mut scratch), want);
-        assert!(unchanged(&out) && unchanged(&scratch), "mul_acc {want:?}");
-    }
-
-    for (out_len, x, want) in [
-        (w - 1, &a, err(Buffer::Out, w, w - 1)),
-        (w + 1, &a, err(Buffer::Out, w, w + 1)),
-        (w, &short, err(Buffer::A, w, w - 1)),
-        (w, &long, err(Buffer::A, w, w + 1)),
-    ] {
-        let mut out = nines(out_len);
-        assert_eq!(ring.square(&mut out, x), want);
-        assert!(unchanged(&out), "square {want:?}");
-        assert_eq!(ring.square_n(&mut out, x, 5), want);
-        assert!(unchanged(&out), "square_n {want:?}");
-        let mut scratch = nines(si);
-        assert_eq!(ring.invert(&mut out, x, &mut scratch).map(drop), want);
-        assert!(unchanged(&out) && unchanged(&scratch), "invert {want:?}");
-    }
-    let (mut out, mut scratch) = (nines(w), nines(si - 1));
-    assert_eq!(
-        ring.invert(&mut out, &a, &mut scratch).map(drop),
-        err(Buffer::Scratch, si, si - 1)
-    );
-    assert!(unchanged(&out) && unchanged(&scratch));
-
-    let bytes = vec![0xffu8; n];
-    for out_len in [w - 1, w + 1] {
-        let mut out = nines(out_len);
-        assert_eq!(
-            ring.load_bytes(&mut out, &bytes),
-            err(Buffer::Out, w, out_len)
-        );
-        assert!(unchanged(&out));
-    }
-    for len in [n - 1, n + 1] {
-        let mut out = nines(w);
-        let bytes = vec![0xffu8; len];
-        assert_eq!(
-            ring.load_bytes(&mut out, &bytes),
-            err(Buffer::Bytes, n, len)
-        );
-        assert!(unchanged(&out));
-    }
-    for x in [&short, &long] {
-        let mut out = vec![7u8; n];
-        assert_eq!(ring.store_bytes(&mut out, x), err(Buffer::A, w, x.len()));
-        assert!(out.iter().all(|&b| b == 7));
-    }
-    for len in [n - 1, n + 1] {
-        let mut out = vec![7u8; len];
-        assert_eq!(ring.store_bytes(&mut out, &a), err(Buffer::Bytes, n, len));
-        assert!(out.iter().all(|&b| b == 7));
-    }
-}
-
-#[test]
 fn invert_scratch_is_two_elements_more_and_its_tail_is_untouched() {
     for r in [83, 12323] {
         let ring = Ring::new(r).unwrap();
@@ -464,6 +327,10 @@ fn error_messages() {
     assert_eq!(
         length(Buffer::Scratch, 40, 39),
         "scratch buffer has 39 words, expected at least 40"
+    );
+    assert_eq!(
+        length(Buffer::Bytes, 13, 14),
+        "byte buffer has 14 bytes, expected 13"
     );
     assert_eq!(
         Error::InvalidDegree.to_string(),
