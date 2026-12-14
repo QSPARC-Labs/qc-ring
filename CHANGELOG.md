@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+### Added
+- A dot product example for `Ring::mul_acc` that reuses one scratch
+  buffer for every call.
+
+### Changed
+- The Cargo archive includes the BIKE known-answer tests and omits the
+  SageMath test harness and its two vector files. The full test suite
+  still runs from the repository, as the README now says. CI checks the
+  archive's file list and runs the tests of the packaged crate.
+
 ## 0.1.2 (2026-12-12)
 ### Added
 - Run-time selection of the carry-less multiply base case, through the
