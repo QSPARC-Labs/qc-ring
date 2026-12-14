@@ -6,7 +6,7 @@
 //! coefficient values.
 
 /// Spreads the 32 bits of `x` to the even bit positions of a 64-bit word:
-/// bit `i` moves to bit `2i`. This is the square of `x` in GF(2)[x].
+/// bit `i` moves to bit `2i`. This is the square of `x` in `GF(2)[x]`.
 pub(crate) fn spread(x: u32) -> u64 {
     let mut x = u64::from(x);
     x = (x | (x << 16)) & 0x0000_ffff_0000_ffff;
