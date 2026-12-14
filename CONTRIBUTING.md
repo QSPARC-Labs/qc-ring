@@ -18,6 +18,10 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
+The SageMath vectors are in the repository but not in the crates.io
+package. `cargo test` in a checkout runs them; `cargo test --test sage`
+runs them alone.
+
 A pull request should:
 
 - add tests for new behavior, and a regression test for a bug fix (CI

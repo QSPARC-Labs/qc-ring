@@ -345,12 +345,14 @@
 //!   conditional move or memory address depends on them, for `r` = 1, 63, 64,
 //!   65, 127, 1000, 4096 and 17669 with dense, all-zero and sparse operands. A
 //!   planted early exit on a zero word was reported on both targets. The other
-//!   operations, with every element input secret, were checked at `r` = 83,
-//!   4096 and 12323 (`invert` at 83 and 12323); a planted branch in `square_n`
-//!   was reported. The same holds on x86-64 with the PCLMULQDQ base case, in
-//!   its SSE and VEX encodings (`+pclmulqdq` and `+avx2,+pclmulqdq`); a planted
-//!   branch on an operand word in that base case was reported. It holds as well
-//!   for the default x86-64 build, which selects the base case at run time:
+//!   operations, the byte conversions [`Ring::load_bytes`] and
+//!   [`Ring::store_bytes`] included, with every element input secret, were
+//!   checked at `r` = 83, 4096 and 12323 (`invert` at 83 and 12323); a planted
+//!   branch in `square_n` was reported. The same holds on x86-64 with the
+//!   PCLMULQDQ base case, in its SSE and VEX encodings (`+pclmulqdq` and
+//!   `+avx2,+pclmulqdq`); a planted branch on an operand word in that base
+//!   case was reported. It holds as well for the default x86-64 build,
+//!   which selects the base case at run time:
 //!   Valgrind's CPU reports PCLMULQDQ, and a Callgrind run confirms that the
 //!   kernel executed; a planted branch in the kernel was reported. The portable
 //!   base case on x86-64 is checked with `--cfg qc_ring_backend="portable"`. In
