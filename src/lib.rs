@@ -1061,29 +1061,13 @@ impl Ring {
     ///
     /// [`Error::BufferLength`] if a length is wrong; `out` is then unchanged.
     pub fn square_n(&self, out: &mut [u64], a: &[u64], n: usize) -> Result<(), Error> {
-        let w = self.words;
-        check_exact(Buffer::Out, out.len(), w)?;
-        check_exact(Buffer::A, a.len(), w)?;
-        let r = self.r;
-        if r & 1 == 1 {
-            power::frobenius_odd(out, a, r, n);
-            out[w - 1] &= self.last_mask;
-            return Ok(());
-        }
-        let step = power::pow2_mod(n, r);
-        out.fill(0);
-        let mut target = 0;
-        for i in 0..r {
-            let bit = (a[i >> 6] >> (i & 63)) & 1;
-            // When r is even, two coefficients can land on the same position;
-            // XOR adds them, as the Frobenius map requires.
-            out[target >> 6] ^= bit << (target & 63);
-            // target + step mod r, without overflow.
-            target = if target >= r - step {
-                target - (r - step)
-            } else {
-                target + step
-            };
+        check_exact(Buffer::Out, out.len(), self.words)?;
+        check_exact(Buffer::A, a.len(), self.words)?;
+        if self.r & 1 == 1 {
+            power::frobenius_odd(out, a, self.r, n);
+            out[self.words - 1] &= self.last_mask;
+        } else {
+            power::frobenius_even(out, a, self.r, n);
         }
         Ok(())
     }
