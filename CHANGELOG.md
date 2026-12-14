@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - A dot product example for `Ring::mul_acc` that reuses one scratch
   buffer for every call.
+- A table in the crate documentation for choosing between
+  `mul`, `mul_acc`, `mul_vartime` and `mul_acc_vartime`.
 
 ### Changed
 - The Cargo archive includes the BIKE known-answer tests and omits the

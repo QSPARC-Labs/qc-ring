@@ -8,10 +8,15 @@
 //!
 //! All on caller-provided buffers, with no allocation:
 //!
-//! - [`Ring::mul`] and [`Ring::mul_acc`]: `out = a b` and `out = out + a b`.
-//! - [`Ring::mul_vartime`] and [`Ring::mul_acc_vartime`]: the same, when
-//!   `b` is public, faster where the portable base case would run. Memory
-//!   addresses depend on `b`.
+//! - Products, chosen by what they do with `out` and whether `b` is public:
+//!
+//!   | Result | Both operands may be secret | `b` must be public |
+//!   |---|---|---|
+//!   | `out = a b` | [`Ring::mul`] | [`Ring::mul_vartime`] |
+//!   | `out = out + a b` | [`Ring::mul_acc`] | [`Ring::mul_acc_vartime`] |
+//!
+//!   The `vartime` methods are faster where the portable base case would
+//!   run, and there their memory addresses depend on `b`.
 //! - [`Ring::square`] and [`Ring::square_n`]: `a^2` and `a^(2^n)`, which
 //!   only move coefficients and need no scratch.
 //! - [`Ring::invert`]: `a^-1`, for prime `r` with 2 primitive mod `r`, as
