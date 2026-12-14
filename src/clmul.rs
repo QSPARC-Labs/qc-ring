@@ -82,6 +82,8 @@ impl Clmul {
     )))]
     #[inline]
     pub(crate) fn detect() -> Option<Self> {
+        #[cfg(test)]
+        tests::DETECT_CALLS.set(tests::DETECT_CALLS.get() + 1);
         if detected::get() && !portable_forced() {
             Some(Self(()))
         } else {
@@ -581,38 +583,38 @@ pub(crate) mod tests {
     std::thread_local! {
         /// Calls of the kernel on this thread, counted in test builds.
         pub(crate) static KERNEL_CALLS: Cell<usize> = const { Cell::new(0) };
+
+        /// Calls of `Clmul::detect` on this thread, counted in test builds.
+        pub(crate) static DETECT_CALLS: Cell<usize> = const { Cell::new(0) };
     }
 
-    /// A product through the public API runs the kernel exactly when this
+    /// A product through the public API calls the kernel exactly when this
     /// build and CPU select it, so a run that reports the carry-less
-    /// multiply has also executed it. The same holds for the product with
-    /// a public operand.
+    /// multiply has also executed it. It calls `Clmul::detect` exactly when
+    /// the selection is made at run time: a run that reports `static` calls
+    /// the kernel and not the run-time check, and one that reports
+    /// `dispatch-clmul` calls both. CI relies on this in place of looking
+    /// for function names in the coverage report. The same holds for the
+    /// product with a public operand.
     #[test]
     fn product_runs_the_selected_kernel() {
-        let selected = super::selected_base_case() != "dispatch-portable";
-        assert_eq!(kernel_runs(), selected);
-        assert_eq!(vartime_kernel_runs(), selected);
+        let selected = super::selected_base_case();
+        let expected = (selected != "dispatch-portable", selected != "static");
+        assert_eq!(calls(crate::Ring::mul), expected, "{selected}");
+        assert_eq!(calls(crate::Ring::mul_vartime), expected, "{selected}");
     }
 
-    /// Whether `Ring::mul` on this thread calls the kernel.
-    fn kernel_runs() -> bool {
-        calls_kernel(crate::Ring::mul)
-    }
-
-    /// Whether `Ring::mul_vartime` on this thread calls the kernel.
-    fn vartime_kernel_runs() -> bool {
-        calls_kernel(crate::Ring::mul_vartime)
-    }
-
-    /// Whether the product `f` on this thread calls the kernel.
-    fn calls_kernel(f: crate::ProductFn) -> bool {
+    /// Whether the product `f`, on this thread, calls the kernel and
+    /// whether it calls `Clmul::detect`. Both counters are read around the
+    /// product call alone.
+    fn calls(f: crate::ProductFn) -> (bool, bool) {
         let ring = crate::Ring::new(12323).unwrap();
         let a = vec![0x9e37_79b9_7f4a_7c15; ring.words()];
         let mut out = vec![0; ring.words()];
         let mut scratch = vec![0; ring.scratch_words()];
-        let before = KERNEL_CALLS.get();
+        let (kernel, detect) = (KERNEL_CALLS.get(), DETECT_CALLS.get());
         f(&ring, &mut out, &a, &a, &mut scratch).unwrap();
-        KERNEL_CALLS.get() > before
+        (KERNEL_CALLS.get() > kernel, DETECT_CALLS.get() > detect)
     }
 
     /// The base case, if this CPU has the instruction. Every test of it
@@ -701,8 +703,8 @@ pub(crate) mod tests {
             use crate::table::tests::TABLE_CALLS;
             assert!(portable(|| {
                 let before = TABLE_CALLS.get();
-                !super::kernel_runs()
-                    && !super::vartime_kernel_runs()
+                !super::calls(crate::Ring::mul).0
+                    && !super::calls(crate::Ring::mul_vartime).0
                     && TABLE_CALLS.get() > before
                     && super::super::selected_base_case() == "dispatch-portable"
             }));

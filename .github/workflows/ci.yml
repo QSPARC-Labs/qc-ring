@@ -150,16 +150,19 @@ jobs:
   # table.rs and karatsuba.rs; the runner's CPU must have PCLMULQDQ, and the
   # tests force the portable fallback on one thread to cover it), the forced
   # portable build (toom.rs, table.rs and karatsuba.rs, no clmul.rs) and the
-  # PCLMULQDQ build
-  # (compile-time selection, which has clmul.rs). They use separate target
-  # directories, so their profiles cannot mix. Each run proves its mode: a
-  # test fails unless the build selects the base case in
-  # QC_RING_EXPECT_BASE_CASE, and a check after the run fails if the report
-  # lacks the expected files, or the function only that mode compiles
-  # (Clmul::detect for run-time selection, Clmul::new for compile time). Debug, not release: in release
-  # builds small functions are inlined across crates, and llvm-cov can then
-  # take their counts from a test binary that never calls them. Codecov
-  # merges the two uploads; it only reports, and cannot fail the job.
+  # PCLMULQDQ build (compile-time selection, which has clmul.rs). They use
+  # separate target directories, so their profiles cannot mix. Each run proves
+  # its mode: a test fails unless the build selects the base case in
+  # QC_RING_EXPECT_BASE_CASE, which each step must set, and another test fails
+  # unless mul and mul_vartime call both the run-time check and the carry-less
+  # multiply kernel in dispatch-clmul, and the kernel without the check in
+  # static (see product_runs_the_selected_kernel in src/clmul.rs). The cfg of
+  # Clmul::new and Clmul::detect keeps each out of the other mode. A check
+  # after the run fails if the report lacks the expected files. Debug, not
+  # release: in release builds small functions are inlined across crates, and
+  # llvm-cov can then take their counts from a test binary that never calls
+  # them. Codecov merges the three uploads; it only reports, and cannot fail
+  # the job.
   coverage:
     runs-on: ubuntu-latest
     steps:
@@ -173,17 +176,17 @@ jobs:
       - name: Coverage, default build
         run: |
           grep -q -w pclmulqdq /proc/cpuinfo || { echo "this runner has no PCLMULQDQ"; exit 1; }
+          [ -n "$QC_RING_EXPECT_BASE_CASE" ] || { echo "QC_RING_EXPECT_BASE_CASE is not set"; exit 1; }
           cargo llvm-cov --locked --all-targets --fail-under-lines 100 --lcov --output-path default.info \
             || { echo "default build: line coverage below 100% or a test failed"; exit 1; }
           for f in clmul toom table karatsuba; do
             grep -q "/src/$f\\.rs$" default.info || { echo "default report lacks src/$f.rs"; exit 1; }
           done
-          grep -q '^FN:.*5Clmul6detect' default.info || { echo "default report lacks Clmul::detect"; exit 1; }
-          if grep -q '^FN:.*5Clmul3new' default.info; then echo "default report has Clmul::new"; exit 1; fi
         env:
           QC_RING_EXPECT_BASE_CASE: dispatch-clmul
       - name: Coverage, portable build
         run: |
+          [ -n "$QC_RING_EXPECT_BASE_CASE" ] || { echo "QC_RING_EXPECT_BASE_CASE is not set"; exit 1; }
           cargo llvm-cov --locked --all-targets --fail-under-lines 100 --lcov --output-path portable.info \
             || { echo "portable build: line coverage below 100% or a test failed"; exit 1; }
           grep -q '/src/toom\.rs$' portable.info || { echo "portable report lacks src/toom.rs"; exit 1; }
@@ -196,11 +199,10 @@ jobs:
           CARGO_LLVM_COV_TARGET_DIR: ${{ github.workspace }}/target/llvm-cov-portable
       - name: Coverage, PCLMULQDQ build
         run: |
+          [ -n "$QC_RING_EXPECT_BASE_CASE" ] || { echo "QC_RING_EXPECT_BASE_CASE is not set"; exit 1; }
           cargo llvm-cov --locked --all-targets --fail-under-lines 100 --lcov --output-path clmul.info \
             || { echo "PCLMULQDQ build: line coverage below 100% or a test failed"; exit 1; }
           grep -q '/src/clmul\.rs$' clmul.info || { echo "PCLMULQDQ report lacks src/clmul.rs"; exit 1; }
-          grep -q '^FN:.*5Clmul3new' clmul.info || { echo "PCLMULQDQ report lacks Clmul::new"; exit 1; }
-          if grep -q '^FN:.*5Clmul6detect' clmul.info; then echo "PCLMULQDQ report has Clmul::detect"; exit 1; fi
         env:
           RUSTFLAGS: -Dwarnings -C target-feature=+pclmulqdq
           QC_RING_EXPECT_BASE_CASE: static
