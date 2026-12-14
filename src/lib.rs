@@ -681,7 +681,6 @@ use clmul as product;
 )))]
 use toom as product;
 
-use core::fmt;
 use core::hint;
 use zeroize::Zeroize;
 
@@ -703,88 +702,10 @@ const MAX_SLICE_WORDS: usize = isize::MAX.unsigned_abs() / size_of::<u64>();
 /// and 11 on Cortex-M3.
 const REPEATED_SQUARING_BELOW: usize = 8;
 
-/// Errors returned by this crate.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum Error {
-    /// `r` is zero, or so large that the scratch buffer could not exist.
-    InvalidDegree,
-    /// A buffer has the wrong length.
-    BufferLength {
-        /// Which argument was wrong.
-        buffer: Buffer,
-        /// The length required (for scratch, the minimum).
-        expected: usize,
-        /// The length given.
-        actual: usize,
-    },
-    /// [`Ring::invert`] does not support this `r`: it needs a prime `r` for
-    /// which 2 generates the multiplicative group mod `r`, as in BIKE.
-    InversionUnsupported,
-}
+mod error;
 
-/// Names the argument an [`Error::BufferLength`] refers to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum Buffer {
-    /// The output.
-    Out,
-    /// The left operand.
-    A,
-    /// The right operand.
-    B,
-    /// The scratch buffer.
-    Scratch,
-    /// The byte string of [`Ring::load_bytes`] or [`Ring::store_bytes`].
-    Bytes,
-}
-
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidDegree => {
-                f.write_str("ring degree r must be positive and fit buffer sizes")
-            }
-            Self::BufferLength {
-                buffer,
-                expected,
-                actual,
-            } => {
-                let bound = if *buffer == Buffer::Scratch {
-                    "at least "
-                } else {
-                    ""
-                };
-                let unit = if *buffer == Buffer::Bytes {
-                    "bytes"
-                } else {
-                    "words"
-                };
-                write!(
-                    f,
-                    "{buffer} buffer has {actual} {unit}, expected {bound}{expected}"
-                )
-            }
-            Self::InversionUnsupported => {
-                f.write_str("inversion needs a prime r for which 2 generates the group mod r")
-            }
-        }
-    }
-}
-
-impl core::error::Error for Error {}
-
-impl fmt::Display for Buffer {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Out => "output",
-            Self::A => "left operand",
-            Self::B => "right operand",
-            Self::Scratch => "scratch",
-            Self::Bytes => "byte",
-        })
-    }
-}
+use error::check_exact;
+pub use error::{Buffer, Error};
 
 /// The ring GF(2)\[x\]/(x^r - 1) for a fixed `r`.
 ///
@@ -1304,29 +1225,30 @@ impl Ring {
     )]
     fn add_piece(&self, out: &mut [u64], offset: usize, piece: &[u64]) {
         let w = self.words;
+        // r = 64 q + shift: x^r is bit `shift` of word q.
         let q = self.r / WORD_BITS;
-        let s = self.r % WORD_BITS;
+        let shift = self.r % WORD_BITS;
         let end = offset + piece.len();
         debug_assert!(end <= 2 * w);
         // Words below word w, as they are.
         for t in offset..end.min(w) {
             out[t] ^= piece[t - offset];
         }
-        // Word t from word q up, moved down by r bits. When s == 0, q = w
-        // and t - q < w. When s != 0, q = w - 1, and word t goes to words
-        // t - q and t - q - 1. Only t = 2w - 1 reaches t - q = w, and the
+        // Word t from word q up, moved down by r bits. When shift == 0,
+        // q = w and t - q < w. When shift != 0, q = w - 1, and word t goes to
+        // words t - q and t - q - 1. Only t = 2w - 1 reaches t - q = w, and the
         // bits it would put there are at 2r - 1 or above, so zero.
         for t in offset.max(q)..end {
             let x = piece[t - offset];
             let i = t - q;
-            if s == 0 {
+            if shift == 0 {
                 out[i] ^= x;
             } else {
                 if i < w {
-                    out[i] ^= x >> s;
+                    out[i] ^= x >> shift;
                 }
                 if i > 0 {
-                    out[i - 1] ^= x << (WORD_BITS - s);
+                    out[i - 1] ^= x << (WORD_BITS - shift);
                 }
             }
         }
@@ -1345,15 +1267,16 @@ impl Ring {
     )]
     fn fold(&self, out: &mut [u64], product: impl Fn(usize) -> u64) {
         let w = self.words;
+        // r = 64 q + shift: x^r is bit `shift` of word q.
         let q = self.r / WORD_BITS;
-        let s = self.r % WORD_BITS;
+        let shift = self.r % WORD_BITS;
         for (i, o) in out.iter_mut().enumerate() {
-            // Word i of p >> r. When s != 0, q = w - 1 and q + i + 1 <= 2w - 1;
-            // when s == 0, q = w and q + i <= 2w - 1.
-            let wrapped = if s == 0 {
+            // Word i of p >> r. When shift != 0, q = w - 1 and
+            // q + i + 1 <= 2w - 1; when shift == 0, q = w and q + i <= 2w - 1.
+            let wrapped = if shift == 0 {
                 product(q + i)
             } else {
-                (product(q + i) >> s) | (product(q + i + 1) << (WORD_BITS - s))
+                (product(q + i) >> shift) | (product(q + i + 1) << (WORD_BITS - shift))
             };
             let low = if i == w - 1 {
                 product(i) & self.last_mask
@@ -1416,22 +1339,13 @@ impl Operands for PublicB {
     }
 }
 
-fn check_exact(buffer: Buffer, actual: usize, expected: usize) -> Result<(), Error> {
-    if actual == expected {
-        Ok(())
-    } else {
-        Err(Error::BufferLength {
-            buffer,
-            expected,
-            actual,
-        })
-    }
-}
-
 /// One of the products of [`Ring`], `mul` for one, for tests that run
 /// each.
 #[cfg(test)]
 type ProductFn = fn(&Ring, &mut [u64], &[u64], &[u64], &mut [u64]) -> Result<(), Error>;
+
+#[cfg(test)]
+mod test_rng;
 
 #[cfg(test)]
 mod tests {

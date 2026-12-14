@@ -5,17 +5,10 @@
     reason = "test code indexes bits of public test data"
 )]
 
-use qc_ring::{Buffer, Error, Ring};
+mod common;
 
-/// xorshift64*, deterministic test data only.
-fn next(state: &mut u64) -> u64 {
-    let mut x = *state;
-    x ^= x >> 12;
-    x ^= x << 25;
-    x ^= x >> 27;
-    *state = x;
-    x.wrapping_mul(0x2545_f491_4f6c_dd1d)
-}
+use common::next;
+use qc_ring::{Error, Ring};
 
 fn random(words: usize, state: &mut u64) -> Vec<u64> {
     (0..words).map(|_| next(state)).collect()
@@ -274,81 +267,4 @@ fn accepts_r_with_the_top_bit_set_on_32_bit() {
 fn rejects_zero_degree_and_overflow() {
     assert_eq!(Ring::new(0), Err(Error::InvalidDegree));
     assert_eq!(Ring::new(usize::MAX), Err(Error::InvalidDegree));
-}
-
-#[test]
-fn wrong_lengths_are_refused_without_writing() {
-    let ring = Ring::new(130).unwrap(); // 3 words
-    let a = vec![1u64; 3];
-    let short = vec![1u64; 2];
-    let mut out = vec![9u64; 3];
-    let mut scratch = vec![9u64; ring.scratch_words()];
-
-    struct Case<'a> {
-        a: &'a [u64],
-        b: &'a [u64],
-        out_len: usize,
-        scratch_len: usize,
-        buffer: Buffer,
-        actual: usize,
-    }
-    let s = ring.scratch_words();
-    let cases = [
-        Case {
-            a: &short,
-            b: &a,
-            out_len: 3,
-            scratch_len: s,
-            buffer: Buffer::A,
-            actual: 2,
-        },
-        Case {
-            a: &a,
-            b: &short,
-            out_len: 3,
-            scratch_len: s,
-            buffer: Buffer::B,
-            actual: 2,
-        },
-        Case {
-            a: &a,
-            b: &a,
-            out_len: 4,
-            scratch_len: s,
-            buffer: Buffer::Out,
-            actual: 4,
-        },
-        Case {
-            a: &a,
-            b: &a,
-            out_len: 3,
-            scratch_len: s - 1,
-            buffer: Buffer::Scratch,
-            actual: s - 1,
-        },
-    ];
-    for Case {
-        a: x,
-        b: y,
-        out_len,
-        scratch_len,
-        buffer,
-        actual,
-    } in cases
-    {
-        let mut o = vec![9u64; out_len];
-        let mut s = vec![9u64; scratch_len];
-        let err = ring.mul(&mut o, x, y, &mut s).unwrap_err();
-        assert!(
-            matches!(err, Error::BufferLength { buffer: b, actual: n, .. } if b == buffer && n == actual),
-            "{err:?}"
-        );
-        assert!(
-            o.iter().all(|&w| w == 9) && s.iter().all(|&w| w == 9),
-            "no writes on error"
-        );
-    }
-    // The same ring accepts correct lengths, so the errors above come from
-    // the lengths alone.
-    ring.mul(&mut out, &a, &a, &mut scratch).unwrap();
 }

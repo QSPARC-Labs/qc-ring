@@ -575,6 +575,7 @@ pub(crate) mod tests {
     extern crate std;
     use super::{BASE_WORDS, Clmul};
     use crate::karatsuba::{self, BaseCase, tests as karatsuba_tests};
+    use crate::test_rng::next;
     use alloc::{vec, vec::Vec};
     use core::cell::Cell;
 
@@ -747,6 +748,9 @@ pub(crate) mod tests {
         fn base_cases_agree_through_the_ring() {
             use crate::Ring;
             use alloc::{vec, vec::Vec};
+            // Plain xorshift64, not the shared generator: these fixed
+            // inputs are kept so that the inversions cover both outcomes,
+            // `a` invertible at 12323 and not at 83 and 17669.
             let mut state = 0x4528_21e6_38d0_1377u64;
             let mut next = || {
                 state ^= state << 13;
@@ -782,16 +786,6 @@ pub(crate) mod tests {
                 assert_eq!(selected, portable, "r = {r}");
             }
         }
-    }
-
-    fn next(state: &mut u64) -> u64 {
-        // xorshift64*, deterministic test data only.
-        let mut x = *state;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        *state = x;
-        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
     }
 
     /// `a * b` bit by bit with ordinary branches, for testing only.

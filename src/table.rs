@@ -233,6 +233,7 @@ pub(crate) mod tests {
     extern crate std;
     use super::PublicTable;
     use crate::karatsuba::{BASE_WORDS, BaseCase, tests as karatsuba_tests};
+    use crate::test_rng::next;
     use crate::toom;
     use alloc::{vec, vec::Vec};
     use core::cell::Cell;
@@ -243,16 +244,6 @@ pub(crate) mod tests {
         pub(crate) static TABLE_CALLS: Cell<usize> = const { Cell::new(0) };
         /// Wipes of a table on this thread, counted in test builds.
         pub(crate) static WIPES: Cell<usize> = const { Cell::new(0) };
-    }
-
-    fn next(state: &mut u64) -> u64 {
-        // xorshift64*, deterministic test data only.
-        let mut x = *state;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        *state = x;
-        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
     }
 
     /// Bit-by-bit product with ordinary branches, for testing only.

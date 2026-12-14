@@ -249,14 +249,14 @@ pub(crate) fn mul_pieces<B: BaseCase>(
     add(l, t);
 }
 
-/// Sets `s = x0 + x1`, where `x1` may be shorter and its last word is read
+/// Sets `sum = x0 + x1`, where `x1` may be shorter and its last word is read
 /// through the mask `last`.
-fn add_halves(s: &mut [u64], x0: &[u64], x1: &[u64], last: u64) {
+fn add_halves(sum: &mut [u64], x0: &[u64], x1: &[u64], last: u64) {
     let m = x1.len();
-    s.copy_from_slice(x0);
-    xor_into(&mut s[..m], x1);
+    sum.copy_from_slice(x0);
+    xor_into(&mut sum[..m], x1);
     // Take the masked-off bits back out.
-    s[m - 1] ^= x1[m - 1] & !last;
+    sum[m - 1] ^= x1[m - 1] & !last;
 }
 
 /// Writes `a * b` into `out` for operands of `n <= BASE_WORDS` words,
@@ -500,17 +500,8 @@ pub(crate) mod tests {
         BASE_WORDS, BaseCase, Portable, mul, mul_pieces, pieces_scratch_words, schoolbook,
         scratch_words,
     };
+    use crate::test_rng::next;
     use alloc::{vec, vec::Vec};
-
-    fn next(state: &mut u64) -> u64 {
-        // xorshift64*, deterministic test data only.
-        let mut x = *state;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        *state = x;
-        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
-    }
 
     /// Product with ordinary branches, for testing only: `b` shifted by
     /// `i` is added for every bit `i` set in `a`. Shifting whole words keeps
