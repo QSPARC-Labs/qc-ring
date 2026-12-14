@@ -30,6 +30,8 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install
       - run: cargo fmt --all -- --check
+      # cargo fmt skips modules declared inside a macro, such as `clmul`.
+      - run: rustfmt --edition 2024 --check src/clmul.rs
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked --all-targets
       - run: cargo test --locked --release --all-targets
