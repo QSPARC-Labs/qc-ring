@@ -304,7 +304,7 @@ pub(crate) fn schoolbook(out: &mut [u64], a: &[u64], b: &[u64], last: u64) {
 /// or a conditional select. The masked words are not barriered: once the mask
 /// is opaque there is nothing left to specialize on, and a barrier per word
 /// would block vectorization. `black_box` is best effort, which is why the
-/// compiled code is still checked (see the crate documentation).
+/// compiled code is still checked (see `docs/constant-time.md`).
 #[cfg(target_pointer_width = "64")]
 fn schoolbook_n<const N: usize>(out: &mut [u64], a: &[u64], b: &[u64], last: u64) {
     debug_assert!(N <= BASE_WORDS && a.len() == N && b.len() == N && out.len() == 2 * N);

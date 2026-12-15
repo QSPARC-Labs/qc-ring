@@ -25,6 +25,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   crate docs now say that `--cfg qc_ring_backend="portable"` leaves no
   `unsafe` code in the library, rather than in the crate: the AArch64
   timing example has one `unsafe` block.
+- The front page of the crate documentation is shorter. The full
+  constant-time record and the implementation notes moved to
+  `docs/constant-time.md` and `docs/implementation.md` in the repository,
+  and the HQC and BIKE examples to `Ring::mul_acc_vartime` and
+  `Ring::invert`.
 
 ## 0.1.2 (2026-12-12)
 ### Added

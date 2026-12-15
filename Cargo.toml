@@ -12,7 +12,7 @@ readme = "README.md"
 include = [
     "/src", "/tests", "/examples",
     "!/tests/sage.rs", "!/tests/vectors/sage.txt", "!/tests/vectors/sage_power.txt",
-    "/README.md", "/CHANGELOG.md", "/SECURITY.md",
+    "/README.md", "/CHANGELOG.md", "/SECURITY.md", "/docs",
     "/LICENSE-APACHE", "/LICENSE-MIT", "/clippy.toml",
 ]
 categories = ["cryptography", "no-std", "mathematics"]

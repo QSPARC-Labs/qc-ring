@@ -50,7 +50,7 @@ the right operand of `mul_vartime` and `mul_acc_vartime`, which must be
 public. Timing tests found two differences for all-zero inputs: `invert`
 in the portable build on one x86-64 CPU at its normal clock, likely from
 frequency scaling, which constant-time code does not prevent, and
-version 0.1.0 on one AArch64 CPU. The [crate documentation][ct-link]
+version 0.1.0 on one AArch64 CPU. The [constant-time record][ct-link]
 lists what has and has not been checked; read it before using the crate
 on secret data. See [SECURITY.md](SECURITY.md) to report a vulnerability.
 
@@ -85,7 +85,7 @@ conditions.
 [crate-link]: https://crates.io/crates/qc-ring
 [docs-image]: https://docs.rs/qc-ring/badge.svg
 [docs-link]: https://docs.rs/qc-ring/
-[ct-link]: https://docs.rs/qc-ring/latest/qc_ring/#constant-time
+[ct-link]: https://github.com/QSPARC-Labs/qc-ring/blob/main/docs/constant-time.md
 [coverage-image]: https://codecov.io/gh/QSPARC-Labs/qc-ring/graph/badge.svg
 [coverage-link]: https://codecov.io/gh/QSPARC-Labs/qc-ring
 [scorecard-image]: https://api.scorecard.dev/projects/github.com/QSPARC-Labs/qc-ring/badge
