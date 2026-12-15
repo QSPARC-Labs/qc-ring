@@ -1,6 +1,6 @@
 [package]
 name = "qc-ring"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 rust-version = "1.85"
 description = "Constant-time, allocation-free arithmetic in GF(2)[x]/(x^r - 1) for quasi-cyclic codes such as HQC and BIKE"

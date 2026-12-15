@@ -5,31 +5,34 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 0.1.3 (2026-12-15)
 ### Added
 - A dot product example for `Ring::mul_acc` that reuses one scratch
   buffer for every call.
 - A table in the crate documentation for choosing between
   `mul`, `mul_acc`, `mul_vartime` and `mul_acc_vartime`.
-- A CI job that runs `cargo-semver-checks` on every change, against the
-  latest release on crates.io at or below the version in Cargo.toml.
 
 ### Changed
-- The Cargo archive includes the BIKE known-answer tests and omits the
-  SageMath test harness and its two vector files. The full test suite
-  still runs from the repository, as CONTRIBUTING.md says. CI checks the
-  archive's file list and runs the tests of the packaged crate.
-- `unsafe` code is allowed function by function in the carry-less
-  multiply base case, not in its whole module; the rest of the library
-  still denies it, and builds without that base case still forbid it. The
-  crate docs now say that `--cfg qc_ring_backend="portable"` leaves no
-  `unsafe` code in the library, rather than in the crate: the AArch64
-  timing example has one `unsafe` block.
+- The crates.io package omits the SageMath test harness and its two
+  vector files. The full test suite runs from the repository, as
+  CONTRIBUTING.md says.
+- The crate docs and README say that the library, rather than the crate,
+  has no `unsafe` code outside the hardware base case: the AArch64 timing
+  example has one `unsafe` block. The crate docs add that the library has
+  none at all with `--cfg qc_ring_backend="portable"`.
+- `Error` and `Buffer` are defined in a private `error` module and
+  re-exported from the crate root, so import paths are unchanged.
+  `core::any::type_name` now reports `qc_ring::error::Error` and
+  `qc_ring::error::Buffer`.
 - The front page of the crate documentation is shorter. The full
   constant-time record and the implementation notes moved to
-  `docs/constant-time.md` and `docs/implementation.md` in the repository,
-  and the HQC and BIKE examples to `Ring::mul_acc_vartime` and
-  `Ring::invert`.
+  `docs/constant-time.md` and `docs/implementation.md`, which the package
+  includes, and the HQC and BIKE examples to `Ring::mul_acc_vartime` and
+  `Ring::invert`. The README is shorter too.
+- The docs of the carry-less multiply base case state that it takes 1 to
+  20 words per operand, and that it needs an environment that allows
+  SIMD instructions and saves their registers, which in a kernel or other
+  bare-metal code is up to the caller.
 
 ## 0.1.2 (2026-12-12)
 ### Added
