@@ -13,11 +13,16 @@
 //!
 //! This is the only module of the crate with `unsafe` code. The
 //! `core::arch` intrinsics must be called in an `unsafe` block, and so must
-//! the kernel when the feature is not enabled for the whole build. Each
-//! block calls intrinsics on values only, never on pointers, so the one
-//! thing it relies on is that the CPU has the instruction, and its `SAFETY`
-//! comment says why. The crate denies unsafe code; each function here that
-//! has some allows it for itself, with `#[expect(unsafe_code)]`.
+//! the kernel, an `unsafe fn` compiled with the target feature. Each block
+//! calls intrinsics on values only, never on pointers, so it relies on two
+//! things: that the CPU has the instruction, which its `SAFETY` comment
+//! explains, and that the environment lets SIMD instructions run and saves
+//! their registers across context switches and interrupts. An operating
+//! system does the second for user processes; in a kernel or other
+//! bare-metal code it is up to the caller, whether the instruction is
+//! selected at compile time or detected at run time, since detection only
+//! asks whether the CPU has it. The crate denies unsafe code; each function
+//! here that has some allows it for itself, with `#[expect(unsafe_code)]`.
 //!
 //! The operands are split into lanes of two words. Each pair of lanes is
 //! multiplied by one Karatsuba step on words, three carry-less multiplies,
@@ -47,7 +52,8 @@ const LANES: usize = BASE_WORDS.div_ceil(2);
 
 /// The carry-less multiply base case. A value of this type exists only
 /// where the CPU has the instruction, which is what makes it safe to call
-/// the kernel through it.
+/// the kernel through it in an environment that allows SIMD instructions
+/// (see the module documentation).
 ///
 /// Whether the CPU has the instruction is public: it depends on the
 /// hardware, never on the operands. Selecting a base case from it is a
@@ -123,7 +129,9 @@ impl BaseCase for Clmul {
     #[expect(unsafe_code, reason = "calls the kernel, which needs the instruction")]
     fn mul(self, out: &mut [u64], a: &[u64], b: &[u64], last: u64) {
         // SAFETY: `self` exists, so the CPU has the instruction (see
-        // `Clmul`), which is the only precondition of `mul`.
+        // `Clmul`). The environment allowing SIMD instructions, the other
+        // precondition of `mul`, is the caller's (see the module
+        // documentation).
         unsafe { mul(out, a, b, last) }
     }
 }
@@ -252,7 +260,7 @@ pub(crate) fn mul_pieces_vartime(
     }
 }
 
-/// Writes `a * b` into `out` for operands of `n <= BASE_WORDS` words,
+/// Writes `a * b` into `out` for operands of `1 <= n <= BASE_WORDS` words,
 /// dispatching on the public number of lanes so that each size gets
 /// fixed-size, unrolled code.
 ///
@@ -263,7 +271,8 @@ pub(crate) fn mul_pieces_vartime(
 /// # Safety
 ///
 /// The CPU must have the carry-less multiply: PCLMULQDQ on x86-64, `FEAT_AES`
-/// and `FEAT_PMULL` on AArch64. Call it through [`Clmul`].
+/// and `FEAT_PMULL` on AArch64. Call it through [`Clmul`]. The environment
+/// must also allow SIMD instructions (see the module documentation).
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "pclmulqdq"))]
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "aes"))]
 #[expect(unsafe_code, reason = "needs the instruction; calls `mul_lanes`")]
@@ -284,7 +293,7 @@ unsafe fn mul(out: &mut [u64], a: &[u64], b: &[u64], last: u64) {
             8 => mul_lanes::<8>(out, a, b, last),
             9 => mul_lanes::<9>(out, a, b, last),
             10 => mul_lanes::<10>(out, a, b, last),
-            _ => unreachable!("clmul::mul: operands longer than BASE_WORDS"),
+            _ => unreachable!("clmul::mul: operands of 0 or more than BASE_WORDS words"),
         }
     }
 }
@@ -302,8 +311,8 @@ unsafe fn mul(out: &mut [u64], a: &[u64], b: &[u64], last: u64) {
 ///
 /// # Safety
 ///
-/// The CPU must have the carry-less multiply, as for [`mul`]. The lengths
-/// are checked by slice indexing, not assumed.
+/// The preconditions of [`mul`]. The lengths are checked by slice indexing,
+/// not assumed.
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "pclmulqdq"))]
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "aes"))]
 #[inline]
@@ -379,10 +388,15 @@ use core::arch::x86_64::{
 #[derive(Clone, Copy)]
 struct Lane(__m128i);
 
-// Every intrinsic below needs SSE2, which every x86-64 CPU has and the
-// x86-64 targets enable, except `_mm_clmulepi64_si128`, which needs
-// PCLMULQDQ and is called only from the `unsafe` methods that require it.
-// None takes a pointer, so the CPU features are their only precondition.
+// Every intrinsic below needs SSE2, except `_mm_clmulepi64_si128`, which
+// needs PCLMULQDQ and is called only from the `unsafe` methods that require
+// it. Every x86-64 CPU has SSE2, and the x86-64 targets with an operating
+// system enable it. `x86_64-unknown-none` does not, and compiles this module
+// only with `+pclmulqdq`, which implies SSE2; Rust 1.100.1 rejects that
+// build (rust-lang/rust#117938). Its default build leaves this module out
+// and uses the portable base case. None takes a pointer, so beyond these features the
+// intrinsics rely only on the environment allowing SIMD instructions (see
+// the module documentation).
 #[cfg(target_arch = "x86_64")]
 impl Lane {
     #[inline(always)]
@@ -398,7 +412,7 @@ impl Lane {
     )]
     #[expect(unsafe_code, reason = "calls an SSE2 intrinsic")]
     fn new(w0: u64, w1: u64) -> Self {
-        // SAFETY: needs only SSE2, which every x86-64 CPU has.
+        // SAFETY: needs SSE2 (see above `impl Lane`).
         Self(unsafe { _mm_set_epi64x(w1 as i64, w0 as i64) })
     }
 
@@ -410,7 +424,7 @@ impl Lane {
     )]
     #[expect(unsafe_code, reason = "calls SSE2 intrinsics")]
     fn words(self) -> (u64, u64) {
-        // SAFETY: needs only SSE2, which every x86-64 CPU has.
+        // SAFETY: needs SSE2 (see above `impl Lane`).
         unsafe {
             (
                 _mm_cvtsi128_si64(self.0) as u64,
@@ -422,7 +436,7 @@ impl Lane {
     #[inline(always)]
     #[expect(unsafe_code, reason = "calls an SSE2 intrinsic")]
     fn xor(self, other: Self) -> Self {
-        // SAFETY: needs only SSE2, which every x86-64 CPU has.
+        // SAFETY: needs SSE2 (see above `impl Lane`).
         Self(unsafe { _mm_xor_si128(self.0, other.0) })
     }
 
@@ -430,7 +444,7 @@ impl Lane {
     #[inline(always)]
     #[expect(unsafe_code, reason = "calls SSE2 intrinsics")]
     fn fold(self) -> Self {
-        // SAFETY: needs only SSE2, which every x86-64 CPU has.
+        // SAFETY: needs SSE2 (see above `impl Lane`).
         Self(unsafe { _mm_xor_si128(self.0, _mm_shuffle_epi32::<0x4e>(self.0)) })
     }
 
@@ -438,7 +452,7 @@ impl Lane {
     #[inline(always)]
     #[expect(unsafe_code, reason = "calls an SSE2 intrinsic")]
     fn shift_up(self) -> Self {
-        // SAFETY: needs only SSE2, which every x86-64 CPU has.
+        // SAFETY: needs SSE2 (see above `impl Lane`).
         Self(unsafe { _mm_slli_si128::<8>(self.0) })
     }
 
@@ -446,7 +460,7 @@ impl Lane {
     #[inline(always)]
     #[expect(unsafe_code, reason = "calls an SSE2 intrinsic")]
     fn shift_down(self) -> Self {
-        // SAFETY: needs only SSE2, which every x86-64 CPU has.
+        // SAFETY: needs SSE2 (see above `impl Lane`).
         Self(unsafe { _mm_srli_si128::<8>(self.0) })
     }
 
@@ -454,12 +468,13 @@ impl Lane {
     ///
     /// # Safety
     ///
-    /// The CPU must have PCLMULQDQ.
+    /// The CPU must have PCLMULQDQ, and the environment must allow SIMD
+    /// instructions (see the module documentation).
     #[inline(always)]
     #[expect(unsafe_code, reason = "needs PCLMULQDQ; calls its intrinsic")]
     unsafe fn mul_low(self, other: Self) -> Self {
-        // SAFETY: the caller guarantees PCLMULQDQ, the intrinsic's only
-        // precondition.
+        // SAFETY: the caller guarantees PCLMULQDQ, which the intrinsic
+        // needs, and an environment that allows it; it takes no pointer.
         Self(unsafe { _mm_clmulepi64_si128::<0x00>(self.0, other.0) })
     }
 
@@ -467,7 +482,8 @@ impl Lane {
     ///
     /// # Safety
     ///
-    /// The CPU must have PCLMULQDQ.
+    /// The CPU must have PCLMULQDQ, and the environment must allow SIMD
+    /// instructions (see the module documentation).
     #[inline(always)]
     #[expect(unsafe_code, reason = "needs PCLMULQDQ; calls its intrinsic")]
     unsafe fn mul_high(self, other: Self) -> Self {
@@ -564,13 +580,14 @@ impl Lane {
 /// # Safety
 ///
 /// The CPU must have `FEAT_AES` and `FEAT_PMULL` (Rust's `aes` feature,
-/// which implies `neon`).
+/// which implies `neon`), and the environment must allow SIMD instructions
+/// (see the module documentation).
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 #[expect(unsafe_code, reason = "needs PMULL; calls its intrinsic")]
 unsafe fn pmull(a: u64, b: u64) -> u128 {
-    // SAFETY: the caller guarantees the features `vmull_p64` requires, its
-    // only precondition: it takes no pointer.
+    // SAFETY: the caller guarantees the features `vmull_p64` requires and an
+    // environment that allows them; it takes no pointer.
     unsafe { core::arch::aarch64::vmull_p64(a, b) }
 }
 
@@ -901,6 +918,17 @@ pub(crate) mod tests {
         let result = std::panic::catch_unwind(move || clmul.mul(&mut out, &x, &x, u64::MAX));
         // The message is a constant, so the payload is a `&str`.
         let message = *result.unwrap_err().downcast_ref::<&str>().unwrap();
-        assert!(message.ends_with("clmul::mul: operands longer than BASE_WORDS"));
+        assert!(message.ends_with("clmul::mul: operands of 0 or more than BASE_WORDS words"));
+    }
+
+    /// The kernel also refuses empty operands; the ring's products never
+    /// pass them, since every ring has at least one word.
+    #[test]
+    fn refuses_empty_operands() {
+        let Some(clmul) = available() else { return };
+        let mut out = [0u64; 0];
+        let result = std::panic::catch_unwind(move || clmul.mul(&mut out, &[], &[], u64::MAX));
+        let message = *result.unwrap_err().downcast_ref::<&str>().unwrap();
+        assert!(message.ends_with("clmul::mul: operands of 0 or more than BASE_WORDS words"));
     }
 }
